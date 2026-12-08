@@ -36,8 +36,11 @@ const CD = 0.62;         // table edge → chair center
 const AISLE = 0.8;       // chair center → walking aisle (outer ring)
 const FRONT = 0.36;      // chair center → where a person stands (toward the table)
 const SEAT_BACK = 0.04;  // hips sit slightly behind the chair center
-const WSP_X = 1.05;      // waiting-area slot spacing (labels must not overlap)
-const WSP_Z = 0.9;
+const WSP_X = 1.3;       // waiting-area slot spacing (v14: 1.05 → v15: wider, easier to tap)
+const WSP_Z = 1.1;       // (v14: 0.9)
+const WAIT_OUT = 0.75;    // v15: rug edge → first waiting column (people stand just off the rug)
+const WAIT_ZIG = 0.4;     // v15: sideways step of every other person in a waiting column
+const WAIT_SIDES = ['L', 'R']; // v15: waiting people stand outside the rug, half left, half right
 const TABLE_Y = 0.64;    // table top (low: the little people are short)
 const CHAIR_Y = 0.34;    // chair seat top
 // Cute figure: round body, big round head, short arms and legs
@@ -71,6 +74,7 @@ const ui = {
   standAll: $('seatingStandAll'),
   speed: $('seatingSpeed'),
   resetView: $('seatingResetView'),
+  goOut: $('seatingGoOut'),
   toast: $('seatingToast'),
   error: $('seatingError'),
   panelBtn: $('seatingPanelBtn'),
@@ -232,7 +236,7 @@ const M = {
   chairs: { 前: DEFAULT_CHAIRS, 右: DEFAULT_CHAIRS, 後: DEFAULT_CHAIRS, 左: DEFAULT_CHAIRS },
   occ: { 前: [], 右: [], 後: [], 左: [] }, // chair index → person id | null
   waiting: [],                         // ids in the waiting area (arrival order)
-  slotOf: new Map(),                   // id → waiting slot index (kept while waiting)
+  slotOf: new Map(),                   // id → waiting slot { side: 'L' | 'R', i } (kept while waiting)
   selected: null,
   changed: false,                      // seats moved by the last action (→ save the day)
 };
@@ -305,15 +309,29 @@ function seatLabels() {
   return out;
 }
 
+// v15: people without a chair stand on the floor just outside the rug — half on the left,
+// half on the right (whoever arrives goes to the side with fewer people waiting).
 function freeSlot() {
-  const used = new Set(M.slotOf.values());
-  let s = 0;
-  while (used.has(s)) s++;
-  return s;
+  const n = { L: 0, R: 0 };
+  M.slotOf.forEach((v) => { n[v.side]++; });
+  const side = n.R < n.L ? 'R' : 'L';
+  const used = new Set();
+  M.slotOf.forEach((v) => { if (v.side === side) used.add(v.i); });
+  let i = 0;
+  while (used.has(i)) i++;
+  return { side, i };
 }
 function addWaiting(id) {
   if (!M.waiting.includes(id)) M.waiting.push(id);
   if (!M.slotOf.has(id)) M.slotOf.set(id, freeSlot());
+}
+// After someone is deleted: renumber each side 0, 1, 2… in the same order (no holes).
+function compactSlots() {
+  WAIT_SIDES.forEach((side) => {
+    const ids = [...M.slotOf.keys()].filter((id) => M.slotOf.get(id).side === side)
+      .sort((a, b) => M.slotOf.get(a).i - M.slotOf.get(b).i);
+    ids.forEach((id, i) => M.slotOf.set(id, { side, i }));
+  });
 }
 function removeWaiting(id) {
   M.waiting = M.waiting.filter((x) => x !== id);
@@ -377,9 +395,9 @@ function persistSeats() {
 // ---------- Layout ----------
 const L = {
   TX: 2, TZ: 2, RX: 3, RZ: 3,       // table half extents, aisle ring half extents
-  mode: 'bottom',                   // waiting area: 'bottom' (near edge) | 'right'
-  mat: { x0: 0, x1: 0, z0: 0, z1: 0 },
-  perRow: 4,
+  mat: { x0: 0, x1: 0, z0: 0, z1: 0 }, // v15: floor area the waiting people may use (for the camera)
+  rows: 1,                          // waiting people per column (along z, the rug's length)
+  cols: 1,                          // columns on each side (outward from the rug)
 };
 
 function computeLayout() {
@@ -389,20 +407,20 @@ function computeLayout() {
   L.TZ = (nz * SP) / 2 + 0.05;
   L.RX = L.TX + CD + AISLE;
   L.RZ = L.TZ + CD + AISLE;
-  const n = Math.max(M.people.size, 1);
-  const aspect = stageAspect();
-  L.mode = aspect > 1.3 ? 'right' : 'bottom';
-  if (L.mode === 'bottom') {
-    L.perRow = Math.max(4, Math.floor((2 * L.RX) / WSP_X));
-    const rows = Math.ceil(n / L.perRow);
-    const halfW = Math.max(L.RX, (L.perRow * WSP_X) / 2);
-    L.mat = { x0: -halfW, x1: halfW, z0: L.RZ + 0.3, z1: L.RZ + 0.75 + (rows - 1) * WSP_Z + 0.5 };
-  } else {
-    L.perRow = Math.max(4, Math.floor((2 * L.RZ) / WSP_Z));   // per column here
-    const cols = Math.ceil(n / L.perRow);
-    const halfH = Math.max(L.RZ, (L.perRow * WSP_Z) / 2);
-    L.mat = { x0: L.RX + 0.3, x1: L.RX + 0.85 + (cols - 1) * WSP_X + 0.5, z0: -halfH, z1: halfH };
-  }
+  // Waiting columns run along the rug's left and right edges. Room for half of everyone on
+  // each side (sized for the whole list, so nobody moves when others sit down or stand up).
+  const half = Math.ceil(Math.max(M.people.size, 1) / 2);
+  L.rows = Math.max(3, Math.floor((2 * L.RZ + 0.3) / WSP_Z));
+  // Portrait screens have height to spare but little width: one long column per side.
+  const w = ui.stage.clientWidth;
+  const h = ui.stage.clientHeight;
+  if (w && h && h > w) L.rows = Math.max(L.rows, half);
+  let maxI = 0;
+  M.slotOf.forEach((v) => { maxI = Math.max(maxI, v.i); });
+  L.cols = Math.max(1, Math.ceil(half / L.rows), Math.floor(maxI / L.rows) + 1);
+  const outer = L.RX + 0.15 + WAIT_OUT + (L.cols - 1) * WSP_X + WAIT_ZIG + 0.5;
+  const halfZ = Math.max(L.RZ + 0.15, ((L.rows - 1) * WSP_Z) / 2 + 0.5);
+  L.mat = { x0: -outer, x1: outer, z0: -halfZ, z1: halfZ };
 }
 
 // 講台 platform: centered on the 前 side, beyond the aisle.
@@ -422,16 +440,19 @@ function chairGeom(side, k) {
   }
 }
 
+// Waiting slot { side, i } → floor position: the column nearest the rug fills first (far → near),
+// then the next column further out.
 function slotPos(slot) {
-  if (L.mode === 'bottom') {
-    const r = Math.floor(slot / L.perRow);
-    const c = slot % L.perRow;
-    return [(c - (L.perRow - 1) / 2) * WSP_X, L.RZ + 0.75 + r * WSP_Z];
-  }
-  const c = Math.floor(slot / L.perRow);
-  const r = slot % L.perRow;
-  return [L.RX + 0.85 + c * WSP_X, (r - (L.perRow - 1) / 2) * WSP_Z];
+  const c = Math.floor(slot.i / L.rows);
+  const r = slot.i % L.rows;
+  // Zigzag down the column (seen on screen): 1st a step right, 2nd a step left, 3rd right, …
+  // so neighbours' heads and name tags don't pile up (the 1st lines up with the 3rd, 5th…).
+  const zig = r % 2 ? -WAIT_ZIG : WAIT_ZIG;
+  const x = L.RX + 0.15 + WAIT_OUT + c * WSP_X;
+  return [(slot.side === 'L' ? -x : x) + zig, (r - (L.rows - 1) / 2) * WSP_Z];
 }
+// Waiting people face the table.
+const slotHeading = (slot) => (slot.side === 'L' ? Math.PI / 2 : -Math.PI / 2);
 
 const add2 = (a, b) => [a[0] + b[0], a[1] + b[1]];
 const mul2 = (a, s) => [a[0] * s, a[1] * s];
@@ -490,8 +511,6 @@ const figures = new Map(); // id → figure
 let chairMeshes = [];
 let table;
 let rug;
-let mat;
-let matLabel;
 let podium;
 let labelWidth = 0.95;
 let hoverMark = null;
@@ -500,16 +519,10 @@ const ELEV_MIN = 25 * (Math.PI / 180);
 const ELEV_MAX = 88 * (Math.PI / 180);
 const DRAG_START = 10;               // px before a press becomes a drag (taps stay taps)
 let lastPointer = null; // last mouse position over the canvas (null = not hovering)
-let hover = null;       // { kind: 'person', id } | { kind: 'chair', side, idx } | { kind: 'waiting' }
+let hover = null;       // { kind: 'person', id } | { kind: 'chair', side, idx }
 
 const geo = {};
 const mats = {};
-
-function stageAspect() {
-  const w = ui.stage.clientWidth || window.innerWidth;
-  const h = ui.stage.clientHeight || window.innerHeight;
-  return w / Math.max(1, h);
-}
 
 // Several geometries merged into one (position + normal only): one draw call.
 function mergeGeos(list) {
@@ -598,6 +611,49 @@ function makePodium() {
   sign.position.set(0, 0.14 + 0.47, -0.05 + 0.301);
   g.add(sign);
   g.add(makeSpeaker());
+  g.add(makeBoard());
+  return g;
+}
+
+// v15: a black electronic whiteboard on a stand behind the 講台, showing 「心成能量學」.
+// Decoration only (never tappable).
+const BOARD_W = 3.4;
+const BOARD_TOP = 2.55;
+const BOARD_Z = -POD_D / 2 - 0.2; // just behind the platform (podium-local)
+function makeBoard() {
+  const g = new THREE.Group();
+  g.position.z = BOARD_Z;
+  const metal = new THREE.MeshLambertMaterial({ color: 0x4b5563 });
+  const h = 1.75;
+  const y0 = BOARD_TOP - h;          // bottom edge of the screen
+  const frame = new THREE.Mesh(new THREE.BoxGeometry(BOARD_W, h, 0.1), new THREE.MeshLambertMaterial({ color: 0x1f2937 }));
+  frame.position.y = y0 + h / 2;
+  g.add(frame);
+  const screen = new THREE.Mesh(new THREE.PlaneGeometry(BOARD_W - 0.16, h - 0.16), new THREE.MeshBasicMaterial({
+    map: textTexture((c, w, hh) => {
+      c.fillStyle = '#05070c';
+      c.fillRect(0, 0, w, hh);
+      c.strokeStyle = 'rgba(148, 163, 184, 0.35)';
+      c.lineWidth = 6;
+      c.strokeRect(10, 10, w - 20, hh - 20);
+      c.fillStyle = '#fde68a';
+      c.font = '800 ' + Math.round(hh * 0.3) + 'px ' + FONT;
+      c.textAlign = 'center';
+      c.textBaseline = 'middle';
+      c.fillText('心成能量學', w / 2, hh / 2 + hh * 0.02);
+    }, 1024, 512),
+  }));
+  screen.position.set(0, y0 + h / 2, 0.051);
+  g.add(screen);
+  // Stand: two posts + feet
+  [-1, 1].forEach((sx) => {
+    const post = new THREE.Mesh(new THREE.BoxGeometry(0.08, y0 + 0.1, 0.08), metal);
+    post.position.set(sx * (BOARD_W / 2 - 0.35), (y0 + 0.1) / 2, -0.08);
+    g.add(post);
+    const foot = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.05, 0.6), metal);
+    foot.position.set(sx * (BOARD_W / 2 - 0.35), 0.025, -0.08);
+    g.add(foot);
+  });
   return g;
 }
 
@@ -641,20 +697,33 @@ function makeSpeaker() {
     add(g, suit, pivot, 0, 0, 0);
     return pivot;
   };
-  const armL = limb(-0.3, 0.5, geo.arm);
-  armL.rotation.z = -0.38;
   limb(-0.12, 0.02, geo.leg);
   limb(0.12, 0.02, geo.leg);
-  // Right arm reaches forward; the hand holds the mic, which leans up to the mouth
-  const armR = limb(0.3, 0.5, geo.arm);
-  armR.rotation.x = -Math.PI / 2;
-  const hand = new THREE.Vector3(0.3, 0.5, 0.34);
-  const mouth = new THREE.Vector3(0.03, 0.84, 0.44);
-  const len = hand.distanceTo(mouth);
+  // v15 pose: his left hand (+x: he faces the room) holds the mic in front of his chest,
+  // straight up to his mouth; his right arm is folded across his chest under it.
+  const armTo = (shoulder, hand) => {
+    const d = hand.distanceTo(shoulder);
+    const pivot = new THREE.Group();
+    pivot.position.copy(shoulder);
+    pivot.quaternion.setFromUnitVectors(new THREE.Vector3(0, -1, 0), hand.clone().sub(shoulder).normalize());
+    hips.add(pivot);
+    add(new THREE.CapsuleGeometry(0.075, Math.max(0.01, d - 0.15), 4, 10).translate(0, -d / 2, 0), suit, pivot, 0, 0, 0);
+  };
+  // Two-part arms (upper arm, round elbow, forearm, hand) so the bends look natural.
+  const joint = (v, m) => add(new THREE.SphereGeometry(0.08, 12, 10), m, hips, v.x, v.y, v.z);
+  const bentArm = (shoulder, elbow, hand) => {
+    armTo(shoulder, elbow);
+    joint(elbow, suit);
+    armTo(elbow, hand);
+    joint(hand, skin);
+  };
+  const micHand = new THREE.Vector3(0.09, 0.44, 0.38);
+  bentArm(new THREE.Vector3(0.3, 0.5, 0), new THREE.Vector3(0.33, 0.22, 0.16), micHand);            // left: holds the mic
+  bentArm(new THREE.Vector3(-0.3, 0.5, 0), new THREE.Vector3(-0.32, 0.24, 0.2), new THREE.Vector3(0.22, 0.29, 0.34)); // right: folded across
+  const len = 0.44; // about an arm long, straight up to the mouth
   const mic = new THREE.Group();
-  mic.position.copy(hand);
-  mic.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), mouth.clone().sub(hand).normalize());
-  add(new THREE.CylinderGeometry(0.04, 0.03, len, 12).translate(0, len / 2, 0), micMat, mic, 0, 0, 0);
+  mic.position.set(micHand.x - 0.02, micHand.y - 0.06, micHand.z + 0.04);
+  add(new THREE.CylinderGeometry(0.03, 0.04, len, 12).translate(0, len / 2, 0), micMat, mic, 0, 0, 0);
   add(new THREE.SphereGeometry(0.09, 16, 12), micHeadMat, mic, 0, len, 0);
   hips.add(mic);
 
@@ -788,16 +857,7 @@ function initGL() {
   podium = makePodium();
   scene.add(podium);
 
-  // Waiting area (等候區)
-  mat = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshLambertMaterial({ color: 0x4b3a1e }));
-  mat.rotation.x = -Math.PI / 2;
-  mat.position.y = 0.006;
-  mat.userData = { kind: 'waiting' };
-  scene.add(mat);
-  hitTargets.push(mat);
-  matLabel = flatText('等候區', 0.42, 'rgba(253, 230, 138, 0.9)');
-  matLabel.position.y = 0.012;
-  scene.add(matLabel);
+  // v15: no separate waiting mat — people without a chair stand on the floor beside the rug.
 
   hoverMark = new THREE.Group();
   const hr = new THREE.Mesh(geo.hoverRing, mats.hoverRing);
@@ -1005,8 +1065,8 @@ function restOf(id) {
       sit: standing ? 0 : 1,
     };
   }
-  const slot = M.slotOf.has(id) ? M.slotOf.get(id) : 0;
-  return { pos: slotPos(slot), heading: 0, sit: 0 };
+  const slot = M.slotOf.get(id) || { side: 'L', i: 0 };
+  return { pos: slotPos(slot), heading: slotHeading(slot), sit: 0 };
 }
 
 function placeAtRest(f) {
@@ -1051,7 +1111,7 @@ function planWalk(f, dest, delay, speed) {
     const s = slotPos(M.slotOf.get(f.id));
     r2 = toRing(s);
     tail = [s];
-    end = [{ t: 'turn', to: 0 }];
+    end = [{ t: 'turn', to: slotHeading(M.slotOf.get(f.id)) }];
   } else {
     const c = chairGeom(dest.side, dest.idx);
     const F = add2(c.pos, mul2(c.inward, FRONT));
@@ -1261,11 +1321,34 @@ function onChair(side, idx) {
   else showToast('先點一個人，再點空位子', 1600, 'info');
 }
 
-function onWaitingArea() {
+// v15: 「去外面」 floats over the head of the selected person while they stand at their chair.
+function placeGoOut() {
   const sel = M.selected;
-  if (!sel) return;
-  if (locate(sel).kind === 'chair') moveToWaiting(sel);
-  else M.selected = null;
+  const f = sel && renderer && pageOpen ? figureOf(sel) : null;
+  const show = !!(f && locate(sel).kind === 'chair' && !isMoving(sel));
+  if (ui.goOut.hidden !== !show) ui.goOut.hidden = !show;
+  if (!show) return;
+  scene.updateMatrixWorld();
+  const p = f.head.getWorldPosition(new THREE.Vector3());
+  p.y += 0.5;
+  p.project(camera);
+  const c = renderer.domElement.getBoundingClientRect();
+  const st = ui.stage.getBoundingClientRect();
+  const x = c.left - st.left + ((p.x + 1) / 2) * c.width;
+  const y = c.top - st.top + ((1 - p.y) / 2) * c.height;
+  ui.goOut.style.transform = 'translate(' + Math.round(x) + 'px, ' + Math.round(y) + 'px) translate(-50%, -100%)';
+}
+
+// 「去外面」: leave the chair and stand outside the rug.
+function goOutside() {
+  const sel = M.selected;
+  if (!sel || locate(sel).kind !== 'chair' || isMoving(sel)) return;
+  moveToWaiting(sel);
+  persistSeats();
+  kick();
+  hover = null;
+  applyHover();
+  refresh();
 }
 
 // What a tap / click at (clientX, clientY) lands on.
@@ -1290,7 +1373,6 @@ function hoverTarget(hit) {
     if (occ) return isMoving(occ) && occ !== M.selected ? null : { kind: 'person', id: occ };
     return M.selected ? { kind: 'chair', side: hit.side, idx: hit.idx } : null;
   }
-  if (hit.kind === 'waiting' && M.selected && locate(M.selected).kind === 'chair') return { kind: 'waiting' };
   return null;
 }
 const hoverKey = (h) => (h ? h.kind + '|' + (h.id || '') + '|' + (h.side || '') + '|' + (h.idx ?? '') : '');
@@ -1345,7 +1427,6 @@ function onTap(clientX, clientY) {
     if (M.selected) deselect(); // tap on empty floor = cancel
   } else if (hit.kind === 'person') onPerson(hit.id);
   else if (hit.kind === 'chair') onChair(hit.side, hit.idx);
-  else if (hit.kind === 'waiting') onWaitingArea();
   if (M.changed) persistSeats();  // the selected day is saved at once
   kick();
   hover = null;
@@ -1437,7 +1518,7 @@ async function clearDay() {
   const k = sourceDay(n - 1);
   const ok = await askConfirm('確定清除第' + n + '天的座位記錄？',
     k ? '清除後，第' + n + '天會改用第' + k + '天的安排。名單不會改變。'
-      : '清除後，第' + n + '天所有人會先站到等候區，再重新安排位子。名單不會改變。',
+      : '清除後，第' + n + '天所有人會先站到外面，再重新安排位子。名單不會改變。',
     '清除');
   if (!ok || !D.days[n] || D.current !== n) return;
   if (busy()) { showToast('請等大家走到位子再清除', 1800, 'info'); return; }
@@ -1495,6 +1576,7 @@ async function deletePerson(id) {
   removeWaiting(id);
   if (M.selected === id) M.selected = null;
   M.people.delete(id);
+  compactSlots();
   const f = figureOf(id);
   if (f) { disposeFigure(f); figures.delete(id); }
   for (let d = 1; d <= DAY_COUNT; d++) if (D.days[d]) delete D.days[d].layout[id];
@@ -1518,11 +1600,6 @@ function relayout(skipId) {
   SIDES.forEach((side, i) => table.labels[i].position.set(lab[side][0], TABLE_Y + 0.005, lab[side][1]));
   rug.scale.set(2 * RX + 0.3, 2 * RZ + 0.3, 1);
   podium.position.set(0, 0, podiumZ());
-  const m = L.mat;
-  mat.scale.set(m.x1 - m.x0, m.z1 - m.z0, 1);
-  mat.position.set((m.x0 + m.x1) / 2, 0.006, (m.z0 + m.z1) / 2);
-  if (L.mode === 'bottom') matLabel.position.set(m.x0 + 0.75, 0.012, m.z0 + 0.2);
-  else matLabel.position.set((m.x0 + m.x1) / 2, 0.012, m.z0 + 0.2);
 
   // Chairs: reuse meshes, add / remove as needed
   const want = [];
@@ -1569,6 +1646,8 @@ function fitCamera() {
   const z1 = Math.max(...zs) + 0.2;
   const pts = [];
   [x0, x1].forEach((x) => [z0, z1].forEach((z) => [0, 1.9].forEach((y) => pts.push(new THREE.Vector3(x, y, z)))));
+  // v15: the whiteboard behind the 講台 sticks up higher than everything else
+  [-BOARD_W / 2, BOARD_W / 2].forEach((x) => pts.push(new THREE.Vector3(x, BOARD_TOP, podiumZ() + BOARD_Z)));
   const target = new THREE.Vector3((x0 + x1) / 2, 0.5, (z0 + z1) / 2);
   const elev = view.elev ?? (h > w ? 62 : 54) * (Math.PI / 180);
   // v14: drag to orbit — yaw turns around the room, elev tilts (0 / default = the v13 view)
@@ -1645,9 +1724,9 @@ function renderView() {
 
 function resize() {
   if (!renderer) return;
-  const mode = L.mode;
+  const rows = L.rows;
   computeLayout();
-  if (mode !== L.mode) relayout(); else fitCamera();
+  if (rows !== L.rows) relayout(); else fitCamera(); // portrait ⇄ landscape changes the columns
 }
 
 // ---------- UI ----------
@@ -1909,16 +1988,17 @@ function refresh() {
   let hint;
   if (!M.people.size) hint = '名單是空的，請按右上角「☰ 名單」新增成員。';
   else if (sel) {
-    hint = '已選「' + sel.name + '」：點位子讓他坐（有人的話，那人去等候區）。' +
-      (locate(sel.id).kind === 'chair' ? '再點他一次＝坐回去。' : '再點他一次＝取消。');
+    hint = '已選「' + sel.name + '」：點位子讓他坐（有人的話，那人站到外面）。' +
+      (locate(sel.id).kind === 'chair' ? '按他頭上的「去外面」＝站到外面；再點他一次＝坐回去。' : '再點他一次＝取消。');
   } else if (nWait) {
-    hint = '等候區還有 ' + nWait + ' 人：點等候區的人，再點位子。' +
+    hint = '外面還有 ' + nWait + ' 人沒有位子：點他，再點位子。' +
       (freeChairCount() < nWait ? '（椅子不夠，請按「＋」加椅子）' : '');
   } else hint = '點一個人讓他站起來，再點要坐的位子。按住拖曳可以轉視角。';
   if (ui.hint.textContent !== hint) ui.hint.textContent = hint;
 
   renderDays();
   renderList();
+  placeGoOut();
   dirty = true;
 }
 
@@ -2007,6 +2087,7 @@ function frame(t) {
   if ((any || animating) && lastPointer) updateHover(); // walkers become pickable on arrival
   const was = animating;
   animating = any;
+  placeGoOut();
   if (any || dirty) {
     renderer.render(scene, camera);
     dirty = any;
@@ -2071,6 +2152,7 @@ buildChairControls();
 buildDayButtons();
 buildSpeedButtons();
 if (ui.resetView) ui.resetView.addEventListener('click', resetView);
+ui.goOut.addEventListener('click', goOutside);
 ui.standAll.addEventListener('click', standAll);
 ui.panelBtn.addEventListener('click', () => setPanel(!panelOpen, true));
 ui.panelClose.addEventListener('click', () => setPanel(false, true));
@@ -2108,7 +2190,7 @@ ui.addForm.addEventListener('submit', (e) => {
   ui.addInput.focus({ preventScroll: true });
   const row = ui.list.querySelector('li[data-id="' + p.id + '"]');
   if (row) row.scrollIntoView({ block: 'nearest' });
-  showToast('已新增「' + p.name + '」，他在等候區，請幫他安排位子', 2400, 'info');
+  showToast('已新增「' + p.name + '」，他先站在外面，請幫他安排位子', 2400, 'info');
 });
 
 ui.list.addEventListener('click', (e) => {
@@ -2234,9 +2316,11 @@ const testApi = {
     return { ...rectOfPoints(pts), z: [b.min.z, b.max.z], aisleZ: -L.RZ, frontChairZ: -(L.TZ + CD) };
   },
   chairXY: (side, idx) => { const g = chairGeom(side, idx); return screenOf(g.pos[0], 0.4, g.pos[1]); },
-  waitingXY: () => screenOf((L.mat.x0 + L.mat.x1) / 2 + (L.mode === 'bottom' ? L.mat.x1 * 0.8 : 0), 0, L.mode === 'bottom' ? (L.mat.z0 + L.mat.z1) / 2 : L.mat.z1 - 0.3),
+  goOutVisible: () => !ui.goOut.hidden,
   hitAt: (x, y) => pickAt(x, y),   // what a tap at (x, y) would hit
   hover: () => hover,
   speed: () => speedMul,
+  waitLayout: () => ({ slots: Object.fromEntries(M.slotOf), rows: L.rows, cols: L.cols, rug: L.RX + 0.15 }),
+  slotXY: (id) => { const f = figureOf(id); return f ? screenOf(f.pos[0], 0, f.pos[1]) : null; },
 };
 window.ShareTimerSeating = { requestClose, _test: testApi };

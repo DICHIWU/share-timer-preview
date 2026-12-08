@@ -1135,6 +1135,24 @@ button, input { font: inherit; color: inherit; }
   font-weight: 700;
 }
 .btn.seating-reset-view[hidden] { display: none; }
+.btn.seating-goout {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 3;
+  min-height: 44px;
+  padding: 4px 14px;
+  background: #f59e0b;
+  border: 2px solid #fef3c7;
+  border-radius: 999px;
+  color: #1f2937;
+  font-size: 1.05rem;
+  font-weight: 800;
+  white-space: nowrap;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, .45);
+  will-change: transform;
+}
+.btn.seating-goout[hidden] { display: none; }
 .seating-error {
   margin: 0;
   padding: 24px;
