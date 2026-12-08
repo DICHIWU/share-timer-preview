@@ -1284,7 +1284,8 @@
 
   if (el.seatingBtn && el.seatingPage) {
     el.seatingBtn.addEventListener('click', () => setPage('seating'));
-    // 回計時: seating.js may refuse (「還有 N 人沒有位子」). If it failed to load, just go back.
+    // 回計時: seating.js may refuse (only while its confirm box is open; v14 lets people go back
+    // with unseated people). If it failed to load, just go back.
     el.seatingBack.addEventListener('click', () => {
       const api = window.ShareTimerSeating;
       if (api && typeof api.requestClose === 'function' && !api.requestClose()) return;

@@ -138,6 +138,8 @@
     <div class="seating-info" id="seatingInfo">
       <!-- v13: 第1天～第4天 (each day keeps its own seats; built by seating.js) -->
       <div class="seating-days" id="seatingDays" role="group" aria-label="選擇第幾天的座位"></div>
+      <!-- v14: 人物速度 1倍／2倍／4倍 (built by seating.js) -->
+      <div class="seating-speed" id="seatingSpeed" role="group" aria-label="人物速度"></div>
       <!-- Hint strip; messages (「還有 N 人沒有位子」…) show here, never over the 3D name tags -->
       <div class="seating-msg">
         <p class="seating-hint" id="seatingHint" aria-live="polite">點一個人讓他站起來，再點要坐的位子。</p>
@@ -146,6 +148,8 @@
     </div>
     <div class="seating-stage" id="seatingStage">
       <p class="seating-error" id="seatingError" hidden></p>
+      <!-- v14: press-and-drag turns the view; this puts it back -->
+      <button type="button" class="btn seating-reset-view" id="seatingResetView" hidden>↺ 回正視角</button>
     </div>
     <footer class="seating-chairs" id="seatingChairs" role="group" aria-label="每一邊的椅子數">
       <!-- one counter per side: 前 − 3 ＋ (built by seating.js) -->

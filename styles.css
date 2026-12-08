@@ -1022,6 +1022,28 @@ button, input { font: inherit; color: inherit; }
 .btn.seating-day.has-record .seating-day-dot { background: #4ade80; }
 .btn.seating-day.is-on.has-record .seating-day-dot { background: #bbf7d0; }
 
+/* v14: 人物速度 1倍 / 2倍 / 4倍 */
+.seating-speed {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.seating-speed-label { color: var(--muted, #94a3b8); font-size: .95rem; font-weight: 700; margin-right: 2px; }
+.btn.seating-speed-btn {
+  min-width: 52px;
+  min-height: 44px;
+  padding: 4px 8px;
+  background: var(--card-2);
+  border: 2px solid #475569;
+  color: var(--text);
+  font-size: 1rem;
+  font-weight: 700;
+}
+.btn.seating-speed-btn.is-on { background: #0891b2; border-color: #67e8f9; color: #fff; }
+.btn.seating-speed-btn.seating-instant-btn { white-space: nowrap; }
+.btn.seating-speed-btn.seating-instant-btn.is-on { background: #b45309; border-color: #fbbf24; }
+
 .seating-msg {
   position: relative;
   flex: 1 1 260px;
@@ -1091,12 +1113,28 @@ button, input { font: inherit; color: inherit; }
   display: block;
   width: 100%;
   height: 100%;
-  touch-action: none;          /* taps only: no scroll / zoom gestures on the 3D view */
+  touch-action: none;          /* taps + drag-to-turn only: no scroll / zoom gestures on the 3D view */
   cursor: pointer;
   -webkit-user-select: none;
   user-select: none;
   -webkit-touch-callout: none;
 }
+.seating-canvas.is-dragging { cursor: grabbing; }
+/* v14: shown only after the view was turned */
+.btn.seating-reset-view {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  z-index: 2;
+  min-height: 44px;
+  padding: 4px 12px;
+  background: rgba(15, 23, 42, .85);
+  border: 2px solid #67e8f9;
+  color: #fff;
+  font-size: 1rem;
+  font-weight: 700;
+}
+.btn.seating-reset-view[hidden] { display: none; }
 .seating-error {
   margin: 0;
   padding: 24px;
@@ -1249,6 +1287,8 @@ button, input { font: inherit; color: inherit; }
   font-weight: 700;
 }
 .sp-name.text-input:focus-visible { outline: none; border-color: #facc15; }
+/* v14: the default name 「成員 N」 shows semi-transparent while you type the real one */
+.sp-name.text-input::placeholder { color: currentColor; opacity: .4; font-weight: 700; }
 .btn.sp-del {
   grid-area: del;
   width: 48px;
@@ -1299,6 +1339,8 @@ button, input { font: inherit; color: inherit; }
   .seating-info { padding-inline: 8px; row-gap: 4px; }
   .seating-days { flex: 1 1 100%; }
   .btn.seating-day { min-width: 0; padding-inline: 4px; font-size: 1rem; }
+  .seating-speed { flex: 1 1 100%; }
+  .btn.seating-speed-btn { flex: 1 1 0; min-width: 0; }
   .seating-msg { flex-basis: 100%; font-size: .95rem; }
   .seating-toast { font-size: 1.05rem; }
   .seating-chairs {
@@ -1339,6 +1381,8 @@ button, input { font: inherit; color: inherit; }
   .seating-info { padding: 2px 8px; row-gap: 4px; }
   .seating-days { flex: 1 1 100%; gap: 4px; }
   .btn.seating-day { min-width: 0; min-height: 44px; padding-inline: 2px; font-size: .95rem; }
+  .seating-speed { flex: 1 1 100%; }
+  .btn.seating-speed-btn { flex: 1 1 0; min-width: 0; min-height: 40px; }
   .seating-msg { flex-basis: 100%; font-size: .9rem; justify-content: flex-start; }
   .seating-hint { text-align: left; }
   .seating-toast { font-size: 1rem; }

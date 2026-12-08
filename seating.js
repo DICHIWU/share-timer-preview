@@ -49,12 +49,16 @@ const LABEL_Y = 0.04;    // name tag at hip level: the round tummy, arms and fac
 const POD_GAP = 0.4;     // aisle → platform front edge
 const POD_D = 1.3;       // platform depth
 const reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-const WALK_SPEED = reduceMotion ? 4.2 : 2.1;   // units / s
+const WALK_SPEED = reduceMotion ? 5 : 3.2;     // units / s at 1× (v14: faster than v13's 2.1)
 const DAY_WALK = 1.7;                          // day switch: everyone walks a bit faster
-const POSE_TIME = reduceMotion ? 0.2 : 0.42;   // stand up / sit down
+const POSE_TIME = reduceMotion ? 0.16 : 0.28;  // stand up / sit down (v14: was 0.42)
+const SPEED_KEY = 'shareTimer.seatingSpeed.v1'; // v14: 1 / 2 / 4 = speed multiplier, 0 = 瞬移
+const INSTANT = 0;                             // 瞬移: no animation, everyone appears at once
+const SPEEDS = [1, 2, 4, INSTANT];
 
 const COLORS = { m: 0x3b82f6, f: 0xef4444, none: 0xf1f5f9 };
 const LABEL_BORDER = { m: '#2563eb', f: '#dc2626', none: '#94a3b8' };
+const HOVER_COLOR = 0x22d3ee;  // v14: mouse hover (cyan; selected stays yellow)
 
 // ---------- DOM ----------
 const $ = (id) => document.getElementById(id);
@@ -65,6 +69,8 @@ const ui = {
   days: $('seatingDays'),
   chairs: $('seatingChairs'),
   standAll: $('seatingStandAll'),
+  speed: $('seatingSpeed'),
+  resetView: $('seatingResetView'),
   toast: $('seatingToast'),
   error: $('seatingError'),
   panelBtn: $('seatingPanelBtn'),
@@ -488,6 +494,13 @@ let mat;
 let matLabel;
 let podium;
 let labelWidth = 0.95;
+let hoverMark = null;
+const view = { yaw: 0, elev: null }; // v14: camera orbit (elev null = default for the screen shape)
+const ELEV_MIN = 25 * (Math.PI / 180);
+const ELEV_MAX = 88 * (Math.PI / 180);
+const DRAG_START = 10;               // px before a press becomes a drag (taps stay taps)
+let lastPointer = null; // last mouse position over the canvas (null = not hovering)
+let hover = null;       // { kind: 'person', id } | { kind: 'chair', side, idx } | { kind: 'waiting' }
 
 const geo = {};
 const mats = {};
@@ -584,7 +597,92 @@ function makePodium() {
   }));
   sign.position.set(0, 0.14 + 0.47, -0.05 + 0.301);
   g.add(sign);
+  g.add(makeSpeaker());
   return g;
+}
+
+// v14: 大明哥 stands on the 講台 beside the lectern, facing the room, with gray hair and a
+// long microphone (about an arm long). Decoration only: not in the list, never tappable.
+function makeSpeaker() {
+  const suit = new THREE.MeshLambertMaterial({ color: 0x475569 });
+  const skin = new THREE.MeshLambertMaterial({ color: 0xfcd9b6 });
+  const hairMat = new THREE.MeshLambertMaterial({ color: 0x9ca3af });
+  const micMat = new THREE.MeshLambertMaterial({ color: 0xe5e7eb });     // silver handle (shows on the dark suit)
+  const micHeadMat = new THREE.MeshLambertMaterial({ color: 0x111827 }); // black grille
+
+  const root = new THREE.Group();
+  root.position.set(1.0, 0.14, 0.05); // on the platform, right of the lectern
+  root.scale.setScalar(1.15);         // a little bigger than everyone: he's the host
+  const hips = new THREE.Group();
+  hips.position.y = HIP_STAND;
+  root.add(hips);
+  const add = (geom, m, parent, x, y, z) => {
+    const o = new THREE.Mesh(geom, m);
+    o.position.set(x, y, z);
+    parent.add(o);
+    return o;
+  };
+  add(geo.body, suit, hips, 0, 0, 0);
+  const head = new THREE.Group();
+  head.position.y = HEAD_Y;
+  hips.add(head);
+  add(geo.head, skin, head, 0, 0, 0);
+  // Gray hair: a cap over the top and back of the head, the face stays clear
+  const hair = add(new THREE.SphereGeometry(0.33, 22, 12, 0, Math.PI * 2, 0, Math.PI * 0.42), hairMat, head, 0, 0.01, -0.02);
+  hair.rotation.x = -0.35;
+  const shadow = new THREE.Mesh(geo.shadow, mats.shadow);
+  shadow.position.y = 0.008;
+  root.add(shadow);
+
+  const limb = (x, y, g) => {
+    const pivot = new THREE.Group();
+    pivot.position.set(x, y, 0);
+    hips.add(pivot);
+    add(g, suit, pivot, 0, 0, 0);
+    return pivot;
+  };
+  const armL = limb(-0.3, 0.5, geo.arm);
+  armL.rotation.z = -0.38;
+  limb(-0.12, 0.02, geo.leg);
+  limb(0.12, 0.02, geo.leg);
+  // Right arm reaches forward; the hand holds the mic, which leans up to the mouth
+  const armR = limb(0.3, 0.5, geo.arm);
+  armR.rotation.x = -Math.PI / 2;
+  const hand = new THREE.Vector3(0.3, 0.5, 0.34);
+  const mouth = new THREE.Vector3(0.03, 0.84, 0.44);
+  const len = hand.distanceTo(mouth);
+  const mic = new THREE.Group();
+  mic.position.copy(hand);
+  mic.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), mouth.clone().sub(hand).normalize());
+  add(new THREE.CylinderGeometry(0.04, 0.03, len, 12).translate(0, len / 2, 0), micMat, mic, 0, 0, 0);
+  add(new THREE.SphereGeometry(0.09, 16, 12), micHeadMat, mic, 0, len, 0);
+  hips.add(mic);
+
+  // Name tag (same style as everyone's, gold; drawn on top like the others)
+  const canvas = document.createElement('canvas');
+  canvas.width = 320;
+  canvas.height = 112;
+  const c = canvas.getContext('2d');
+  c.beginPath();
+  if (c.roundRect) c.roundRect(5, 5, 310, 102, 26); else c.rect(5, 5, 310, 102);
+  c.fillStyle = '#fef3c7';
+  c.fill();
+  c.lineWidth = 8;
+  c.strokeStyle = '#d97706';
+  c.stroke();
+  c.fillStyle = '#7c2d12';
+  c.font = '800 64px ' + FONT;
+  c.textAlign = 'center';
+  c.textBaseline = 'middle';
+  c.fillText('大明哥', 160, 60);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const label = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, depthTest: false, depthWrite: false, transparent: true }));
+  label.scale.set(0.85, 0.85 * 112 / 320, 1);
+  label.position.set(0, -0.3, 0.1); // at his feet: the mic and his face stay visible
+  label.renderOrder = 10;
+  hips.add(label);
+  return root;
 }
 
 function initGL() {
@@ -614,7 +712,7 @@ function initGL() {
   sun.position.set(3, 9, 6);
   scene.add(sun);
 
-  // Shared geometries / materials (16 people × 8 small meshes stays cheap on an iPad)
+  // Shared geometries / materials (16 people × 6 small meshes (v14: no eyes / cheeks) stays cheap on an iPad)
   geo.body = new THREE.CapsuleGeometry(0.29, 0.16, 6, 16);  // round tummy, 0.74 tall
   geo.body.translate(0, 0.32, 0);                            // hips at −0.05 … 0.69
   geo.head = new THREE.SphereGeometry(0.31, 22, 16);         // big round head
@@ -622,8 +720,6 @@ function initGL() {
   geo.arm.translate(0, -0.135, 0);
   geo.leg = new THREE.CapsuleGeometry(0.09, 0.12, 4, 10);    // short leg, pivot at the hip
   geo.leg.translate(0, -0.15, 0);
-  geo.eyes = mergeGeos([-1, 1].map((s) => new THREE.SphereGeometry(0.045, 10, 8).translate(0.11 * s, 0.04, 0.285)));
-  geo.cheeks = mergeGeos([-1, 1].map((s) => new THREE.SphereGeometry(0.055, 10, 8).scale(1, 0.7, 0.5).translate(0.19 * s, -0.05, 0.235)));
   geo.hit = new THREE.CylinderGeometry(0.4, 0.4, 1.75, 8);
   geo.hit.translate(0, 0.875, 0);
   geo.shadow = new THREE.CircleGeometry(0.34, 20);
@@ -648,12 +744,17 @@ function initGL() {
     f: new THREE.MeshLambertMaterial({ color: COLORS.f }),
     none: new THREE.MeshLambertMaterial({ color: COLORS.none }),
   };
-  mats.eye = new THREE.MeshBasicMaterial({ color: 0x111827 });
-  mats.cheek = new THREE.MeshBasicMaterial({ color: 0xf9a8d4 });
   mats.chair = new THREE.MeshLambertMaterial({ color: 0x9a6b3f });
   mats.hit = new THREE.MeshBasicMaterial({ visible: false });
   mats.shadow = new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.28, depthWrite: false });
   mats.ring = new THREE.MeshBasicMaterial({ color: 0xfacc15, side: THREE.DoubleSide });
+  // v14 hover: a glowing chair + a floor ring + a bobbing arrow above the target
+  mats.chairHover = new THREE.MeshBasicMaterial({ color: HOVER_COLOR });
+  mats.hoverRing = new THREE.MeshBasicMaterial({ color: HOVER_COLOR, side: THREE.DoubleSide, transparent: true, opacity: 0.9, depthWrite: false });
+  geo.hoverRing = new THREE.RingGeometry(0.46, 0.62, 40);
+  geo.hoverRing.rotateX(-Math.PI / 2);
+  geo.arrow = new THREE.ConeGeometry(0.16, 0.3, 16);
+  geo.arrow.rotateX(Math.PI); // point down
 
   // Floor
   const floor = new THREE.Mesh(new THREE.PlaneGeometry(120, 120), new THREE.MeshLambertMaterial({ color: 0x162033 }));
@@ -698,19 +799,52 @@ function initGL() {
   matLabel.position.y = 0.012;
   scene.add(matLabel);
 
+  hoverMark = new THREE.Group();
+  const hr = new THREE.Mesh(geo.hoverRing, mats.hoverRing);
+  hr.position.y = 0.02;
+  hr.renderOrder = 2;
+  hoverMark.add(hr);
+  hoverMark.arrow = new THREE.Mesh(geo.arrow, mats.chairHover);
+  hoverMark.add(hoverMark.arrow);
+  hoverMark.visible = false;
+  scene.add(hoverMark);
+
   // Taps (pointer events cover mouse, touch and pen)
+  // Taps pick; press-and-drag (mouse, finger or pen) turns the view around the room.
   let down = null;
   canvas.addEventListener('pointerdown', (e) => {
     if (!e.isPrimary) return;
-    down = { x: e.clientX, y: e.clientY, id: e.pointerId };
+    down = { x: e.clientX, y: e.clientY, lx: e.clientX, ly: e.clientY, id: e.pointerId, drag: false };
   });
+  canvas.addEventListener('pointermove', (e) => {
+    if (!down || e.pointerId !== down.id) return;
+    if (!down.drag && Math.hypot(e.clientX - down.x, e.clientY - down.y) > DRAG_START) {
+      down.drag = true;
+      try { canvas.setPointerCapture(e.pointerId); } catch (err) { /* not capturable: fine */ }
+      canvas.classList.add('is-dragging');
+      lastPointer = null;
+      updateHover();
+    }
+    if (!down.drag) return;
+    orbit(e.clientX - down.lx, e.clientY - down.ly);
+    down.lx = e.clientX;
+    down.ly = e.clientY;
+  });
+  const endDrag = () => { down = null; canvas.classList.remove('is-dragging'); };
   canvas.addEventListener('pointerup', (e) => {
     if (!down || e.pointerId !== down.id) return;
-    const moved = Math.hypot(e.clientX - down.x, e.clientY - down.y);
-    down = null;
-    if (moved <= 16) onTap(e.clientX, e.clientY);
+    const tap = !down.drag;
+    endDrag();
+    if (tap) onTap(e.clientX, e.clientY);
   });
-  canvas.addEventListener('pointercancel', () => { down = null; });
+  canvas.addEventListener('pointercancel', endDrag);
+  // v14: mouse / pen hover shows what a click would pick (touch has no hover)
+  canvas.addEventListener('pointermove', (e) => {
+    if (e.pointerType === 'touch' || (down && down.drag)) return;
+    lastPointer = { x: e.clientX, y: e.clientY };
+    updateHover();
+  });
+  canvas.addEventListener('pointerleave', () => { lastPointer = null; updateHover(); });
   canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
   new ResizeObserver(() => { if (pageOpen) resize(); }).observe(ui.stage);
@@ -745,8 +879,6 @@ function makeFigure(person) {
   head.position.y = HEAD_Y;
   hips.add(head);
   mesh(geo.head, head, 0, 0, 0);
-  mesh(geo.eyes, head, 0, 0, 0, mats.eye);
-  mesh(geo.cheeks, head, 0, 0, 0, mats.cheek);
   const limb = (x, y, g) => {
     const pivot = new THREE.Group();
     pivot.position.set(x, y, 0);
@@ -796,8 +928,8 @@ function disposeFigure(f) {
   f.label.material.dispose();
 }
 
-function drawLabel(f, person, seat, selected) {
-  const key = person.name + '|' + seat + '|' + (person.gender || '') + '|' + selected;
+function drawLabel(f, person, seat, selected, hovered) {
+  const key = person.name + '|' + seat + '|' + (person.gender || '') + '|' + selected + '|' + hovered;
   if (key === f.labelKey) return;
   f.labelKey = key;
   const g = f.canvas.getContext('2d');
@@ -809,10 +941,10 @@ function drawLabel(f, person, seat, selected) {
   g.beginPath();
   if (g.roundRect) g.roundRect(pad, pad, W - 2 * pad, H - 2 * pad, r);
   else g.rect(pad, pad, W - 2 * pad, H - 2 * pad);
-  g.fillStyle = selected ? '#fde047' : 'rgba(255, 255, 255, 0.95)';
+  g.fillStyle = selected ? '#fde047' : hovered ? '#a5f3fc' : 'rgba(255, 255, 255, 0.95)';
   g.fill();
-  g.lineWidth = 8;
-  g.strokeStyle = LABEL_BORDER[person.gender || 'none'];
+  g.lineWidth = hovered ? 10 : 8;
+  g.strokeStyle = hovered ? '#0891b2' : LABEL_BORDER[person.gender || 'none'];
   g.stroke();
 
   const font = (px) => '700 ' + px + 'px ' + FONT;
@@ -857,7 +989,8 @@ function applyPose(f) {
   f.armR.rotation.x = -0.55 * s + swing * 1.1;
   f.armL.rotation.z = -0.38;                            // stubby arms stick out a bit
   f.armR.rotation.z = 0.38;
-  f.label.scale.set(labelWidth, labelWidth * 0.4, 1);
+  const lw = labelWidth * (f.hovered ? 1.25 : 1); // v14: a hovered name tag grows
+  f.label.scale.set(lw, lw * 0.4, 1);
 }
 
 // Where a person is when nothing is moving (from the model).
@@ -1012,9 +1145,21 @@ function stepFigure(f, dt) {
 
 let animating = false;
 function busy() { return animating; }
+// v14: someone still walking / standing up can't be picked until they arrive; everybody else
+// can be selected and moved while others walk.
+function isMoving(id) {
+  const f = figures.get(id);
+  return !!(f && (f.cur || f.queue.length));
+}
+function stillWalking(id) {
+  const p = M.people.get(id);
+  showToast('「' + (p ? p.name : '') + '」還在走，等他到了再點', 1400, 'info');
+}
 // Called right after planning moves: taps are blocked from now on, not from the next frame.
 function kick() {
   figures.forEach((f) => { if (f.cur || f.queue.length) animating = true; });
+  // 瞬移: finish right away instead of on the next frame (buttons never flicker to disabled)
+  if (animating && speedMul === INSTANT) skipAnimations();
 }
 
 // ---------- Actions ----------
@@ -1101,6 +1246,7 @@ function standAll() {
 
 function onPerson(id) {
   const sel = M.selected;
+  if (sel !== id && isMoving(id)) { stillWalking(id); return; } // the selected one may still be standing up
   if (sel === id) { deselect(); return; }
   const loc = locate(id);
   if (sel && loc.kind === 'chair') { moveToChair(sel, loc.side, loc.idx); return; }
@@ -1110,7 +1256,7 @@ function onPerson(id) {
 
 function onChair(side, idx) {
   const occ = M.occ[side][idx];
-  if (occ) { onPerson(occ); return; }
+  if (occ) { onPerson(occ); return; } // a walker heading here is blocked in onPerson
   if (M.selected) moveToChair(M.selected, side, idx);
   else showToast('先點一個人，再點空位子', 1600, 'info');
 }
@@ -1122,8 +1268,8 @@ function onWaitingArea() {
   else M.selected = null;
 }
 
-function onTap(clientX, clientY) {
-  if (busy()) return;
+// What a tap / click at (clientX, clientY) lands on.
+function pickAt(clientX, clientY) {
   const rect = renderer.domElement.getBoundingClientRect();
   const ndc = new THREE.Vector2(((clientX - rect.left) / rect.width) * 2 - 1, -((clientY - rect.top) / rect.height) * 2 + 1);
   scene.updateMatrixWorld();
@@ -1131,7 +1277,70 @@ function onTap(clientX, clientY) {
   // Name labels are drawn over everything; the nearest label under the finger wins.
   const onLabel = raycaster.intersectObjects(labelTargets, false);
   const hits = onLabel.length ? onLabel : raycaster.intersectObjects(hitTargets, false);
-  const hit = hits.length ? hits[0].object.userData : null;
+  return hits.length ? hits[0].object.userData : null;
+}
+
+// v14: what a click would act on, from the hit (same rules as onPerson / onChair):
+// a person, or an empty chair (an occupied chair counts as its person).
+function hoverTarget(hit) {
+  if (!hit) return null;
+  if (hit.kind === 'person') return isMoving(hit.id) && hit.id !== M.selected ? null : { kind: 'person', id: hit.id };
+  if (hit.kind === 'chair') {
+    const occ = M.occ[hit.side][hit.idx];
+    if (occ) return isMoving(occ) && occ !== M.selected ? null : { kind: 'person', id: occ };
+    return M.selected ? { kind: 'chair', side: hit.side, idx: hit.idx } : null;
+  }
+  if (hit.kind === 'waiting' && M.selected && locate(M.selected).kind === 'chair') return { kind: 'waiting' };
+  return null;
+}
+const hoverKey = (h) => (h ? h.kind + '|' + (h.id || '') + '|' + (h.side || '') + '|' + (h.idx ?? '') : '');
+
+function updateHover() {
+  if (!renderer) return;
+  const next = (lastPointer && pageOpen) ? hoverTarget(pickAt(lastPointer.x, lastPointer.y)) : null;
+  renderer.domElement.style.cursor = next ? 'pointer' : '';
+  if (hoverKey(next) === hoverKey(hover)) return;
+  hover = next;
+  applyHover();
+  refreshLabels();
+}
+
+// The chair a hovered person would be swapped from: only when someone else is selected.
+function hoverChair() {
+  if (!hover) return null;
+  if (hover.kind === 'chair') return hover.idx < M.chairs[hover.side] ? hover : null;
+  if (hover.kind === 'person' && M.selected && M.selected !== hover.id) {
+    const loc = locate(hover.id);
+    if (loc.kind === 'chair') return { side: loc.side, idx: loc.idx };
+  }
+  return null;
+}
+
+function applyHover() {
+  if (!hoverMark) return;
+  const hc = hoverChair();
+  let k = 0;
+  SIDES.forEach((side) => {
+    for (let i = 0; i < M.chairs[side]; i++, k++) {
+      const c = chairMeshes[k];
+      if (c) c.material = hc && hc.side === side && hc.idx === i ? mats.chairHover : mats.chair;
+    }
+  });
+  let at = null;
+  if (hc) at = chairGeom(hc.side, hc.idx).pos;
+  else if (hover && hover.kind === 'person') {
+    const f = figureOf(hover.id);
+    if (f) at = f.pos;
+  }
+  hoverMark.visible = !!at;
+  if (at) hoverMark.position.set(at[0], 0, at[1]);
+  // The arrow floats above an empty chair (a person already has a glowing name tag)
+  hoverMark.arrow.visible = !!(hc && hover.kind === 'chair');
+  dirty = true;
+}
+
+function onTap(clientX, clientY) {
+  const hit = pickAt(clientX, clientY);
   if (!hit) {
     if (M.selected) deselect(); // tap on empty floor = cancel
   } else if (hit.kind === 'person') onPerson(hit.id);
@@ -1139,7 +1348,10 @@ function onTap(clientX, clientY) {
   else if (hit.kind === 'waiting') onWaitingArea();
   if (M.changed) persistSeats();  // the selected day is saved at once
   kick();
+  hover = null;
+  applyHover();
   refresh();
+  updateHover(); // the mouse is still there: show what the next click would do
 }
 
 function changeChairs(side, delta) {
@@ -1172,7 +1384,8 @@ function changeChairs(side, delta) {
 // ---------- Days ----------
 // Replace the seating with another day's. Same chairs on every side → the people who change
 // seats stand up and walk there (a bit faster than usual); otherwise the room is rebuilt at
-// once. While anyone walks, taps / chair buttons / day buttons are blocked (busy()).
+// once. While anyone walks, chair / day / 大家起立 buttons are blocked (busy()); v14: taps on
+// people who have arrived still work (only walkers are blocked, see isMoving).
 function applyModel(next) {
   if (M.selected) {
     const f = figureOf(M.selected);
@@ -1337,6 +1550,7 @@ function relayout(skipId) {
   });
 
   figures.forEach((f) => { if (f.id !== skipId && !f.cur && !f.queue.length) placeAtRest(f); });
+  applyHover();
   fitCamera();
 }
 
@@ -1356,8 +1570,9 @@ function fitCamera() {
   const pts = [];
   [x0, x1].forEach((x) => [z0, z1].forEach((z) => [0, 1.9].forEach((y) => pts.push(new THREE.Vector3(x, y, z)))));
   const target = new THREE.Vector3((x0 + x1) / 2, 0.5, (z0 + z1) / 2);
-  const elev = (h > w ? 62 : 54) * (Math.PI / 180);
-  const dir = new THREE.Vector3(0, Math.sin(elev), Math.cos(elev));
+  const elev = view.elev ?? (h > w ? 62 : 54) * (Math.PI / 180);
+  // v14: drag to orbit — yaw turns around the room, elev tilts (0 / default = the v13 view)
+  const dir = new THREE.Vector3(Math.cos(elev) * Math.sin(view.yaw), Math.sin(elev), Math.cos(elev) * Math.cos(view.yaw));
   const v = new THREE.Vector3();
   const fits = (d) => {
     camera.position.copy(target).addScaledVector(dir, d);
@@ -1407,6 +1622,27 @@ function fitCamera() {
   dirty = true;
 }
 
+function orbit(dx, dy) {
+  const h = Math.max(1, ui.stage.clientHeight);
+  const w = Math.max(1, ui.stage.clientWidth);
+  const cur = view.elev ?? (h > w ? 62 : 54) * (Math.PI / 180);
+  view.yaw -= dx * 0.008;
+  view.elev = Math.min(ELEV_MAX, Math.max(ELEV_MIN, cur + dy * 0.006));
+  fitCamera();
+  renderView();
+}
+
+function resetView() {
+  view.yaw = 0;
+  view.elev = null;
+  fitCamera();
+  renderView();
+}
+
+function renderView() {
+  if (ui.resetView) ui.resetView.hidden = view.yaw === 0 && view.elev === null;
+}
+
 function resize() {
   if (!renderer) return;
   const mode = L.mode;
@@ -1447,6 +1683,61 @@ function buildChairControls() {
   ui.chairs.addEventListener('click', (e) => {
     const b = e.target.closest('button[data-delta]');
     if (b && !b.disabled) changeChairs(b.dataset.side, Number(b.dataset.delta));
+  });
+}
+
+// v14: animation speed 1× / 2× / 4× / 瞬移 (saved per device)
+let speedMul = (() => {
+  const v = readJSON(SPEED_KEY); // null (never set) must not read as 0 = 瞬移
+  return SPEEDS.includes(v) ? v : 1;
+})();
+function buildSpeedButtons() {
+  if (!ui.speed) return;
+  const label = document.createElement('span');
+  label.className = 'seating-speed-label';
+  label.textContent = '速度';
+  ui.speed.append(label);
+  SPEEDS.forEach((v) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'btn seating-speed-btn';
+    b.dataset.speed = String(v);
+    b.textContent = v === INSTANT ? '⚡ 瞬移' : v + '倍';
+    if (v === INSTANT) b.classList.add('seating-instant-btn');
+    b.setAttribute('aria-label', v === INSTANT ? '瞬移：不播動畫，人物直接到位' : '人物速度 ' + v + ' 倍');
+    ui.speed.append(b);
+  });
+  ui.speed.addEventListener('click', (e) => {
+    const b = e.target.closest('button[data-speed]');
+    if (!b) return;
+    speedMul = Number(b.dataset.speed);
+    writeJSON(SPEED_KEY, speedMul);
+    if (speedMul === INSTANT) skipAnimations(); // anyone mid-walk arrives now
+    renderSpeed();
+  });
+  renderSpeed();
+}
+// Finish every walk / stand-up / sit-down at once: the model already holds the final seats.
+function skipAnimations() {
+  if (!renderer) return;
+  figures.forEach((f) => {
+    if (!f.cur && !f.queue.length && !f.walk) return;
+    f.queue.length = 0;
+    f.cur = null;
+    f.fromChair = null;
+    placeAtRest(f);
+  });
+  animating = false;
+  refresh();
+  updateHover();
+}
+
+function renderSpeed() {
+  if (!ui.speed) return;
+  ui.speed.querySelectorAll('button[data-speed]').forEach((b) => {
+    const on = Number(b.dataset.speed) === speedMul;
+    b.classList.toggle('is-on', on);
+    b.setAttribute('aria-pressed', String(on));
   });
 }
 
@@ -1577,14 +1868,21 @@ function renderList() {
   ui.empty.hidden = M.people.size > 0;
 }
 
-function refresh() {
+function refreshLabels() {
   const labels = seatLabels();
   figures.forEach((f) => {
     const p = M.people.get(f.id);
     if (!p) return;
-    drawLabel(f, p, labels.get(f.id) || '等候', M.selected === f.id);
+    const hovered = !!(hover && hover.kind === 'person' && hover.id === f.id);
+    drawLabel(f, p, labels.get(f.id) || '等候', M.selected === f.id, hovered);
+    if (f.hovered !== hovered) { f.hovered = hovered; applyPose(f); }
     f.ring.visible = M.selected === f.id;
   });
+  dirty = true;
+}
+
+function refresh() {
+  refreshLabels();
 
   const isBusy = busy();
   ui.chairs.querySelectorAll('.chair-ctl').forEach((box) => {
@@ -1616,7 +1914,7 @@ function refresh() {
   } else if (nWait) {
     hint = '等候區還有 ' + nWait + ' 人：點等候區的人，再點位子。' +
       (freeChairCount() < nWait ? '（椅子不夠，請按「＋」加椅子）' : '');
-  } else hint = '點一個人讓他站起來，再點要坐的位子。';
+  } else hint = '點一個人讓他站起來，再點要坐的位子。按住拖曳可以轉視角。';
   if (ui.hint.textContent !== hint) ui.hint.textContent = hint;
 
   renderDays();
@@ -1696,10 +1994,17 @@ function frame(t) {
   if (!pageOpen) { rafId = 0; return; }
   rafId = requestAnimationFrame(frame);
   if (!renderer) return;
-  const dt = Math.min(0.05, lastT ? (t - lastT) / 1000 : 0.016);
+  // 瞬移: whatever was just planned finishes at once (the model already holds the result)
+  if (speedMul === INSTANT && Array.from(figures.values()).some((f) => f.cur || f.queue.length)) skipAnimations();
+  const dt = Math.min(0.05, lastT ? (t - lastT) / 1000 : 0.016) * (speedMul || 1);
   lastT = t;
+  if (hoverMark && hoverMark.visible && hoverMark.arrow.visible) {
+    hoverMark.arrow.position.y = 1.3 + Math.sin(t / 180) * 0.08; // bobbing arrow
+    dirty = true;
+  }
   let any = false;
   figures.forEach((f) => { if (stepFigure(f, dt)) any = true; });
+  if ((any || animating) && lastPointer) updateHover(); // walkers become pickable on arrival
   const was = animating;
   animating = any;
   if (any || dirty) {
@@ -1736,6 +2041,9 @@ function open() {
 
 function close() {
   pageOpen = false;
+  lastPointer = null;
+  hover = null;
+  applyHover();
   if (rafId) cancelAnimationFrame(rafId);
   rafId = 0;
   ui.toast.hidden = true;
@@ -1743,19 +2051,11 @@ function close() {
   if (ui.page.contains(document.activeElement)) document.activeElement.blur();
 }
 
-// 回計時: allowed only when everybody has a seat (and nobody is still walking).
+// 回計時: v14 always allowed (only not while a confirm box is open). Walkers arrive at once;
+// people still in the waiting area get a temporary seat in the timer (see writePeople).
 function requestClose() {
   if (!ui.confirm.hidden) return false;
-  if (busy()) {
-    showToast('請等大家走到位子再回計時', 1800, 'info');
-    return false;
-  }
-  if (M.waiting.length && !glFailed) {
-    const n = M.waiting.length;
-    const free = freeChairCount();
-    showToast('還有 ' + n + ' 人沒有位子' + (free < n ? '\n椅子不夠，請先按「＋」加椅子' : ''), 3000, 'warn');
-    return false;
-  }
+  if (busy()) skipAnimations();
   if (M.selected) {
     // Standing at their own chair: just sit back down
     const f = figureOf(M.selected);
@@ -1769,6 +2069,8 @@ function requestClose() {
 // ---------- Events ----------
 buildChairControls();
 buildDayButtons();
+buildSpeedButtons();
+if (ui.resetView) ui.resetView.addEventListener('click', resetView);
 ui.standAll.addEventListener('click', standAll);
 ui.panelBtn.addEventListener('click', () => setPanel(!panelOpen, true));
 ui.panelClose.addEventListener('click', () => setPanel(false, true));
@@ -1826,6 +2128,27 @@ ui.list.addEventListener('change', (e) => {
 });
 ui.list.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && e.target.matches('input.sp-name') && !isImeBusy(e)) e.target.blur();
+});
+// v14: a default name (「成員 3」) is only a placeholder while editing: tapping it empties the box
+// and shows the old name semi-transparent, so the real name can be typed straight away.
+// Leaving the box empty keeps the old name.
+const isDefaultName = (name) => /^成員( \d+)?$/.test(name);
+ui.list.addEventListener('focusin', (e) => {
+  const input = e.target;
+  if (!input.matches('input.sp-name')) return;
+  const p = M.people.get(input.dataset.id);
+  if (p && isDefaultName(p.name) && input.value === p.name) {
+    input.placeholder = p.name;
+    input.value = '';
+  }
+});
+ui.list.addEventListener('focusout', (e) => {
+  const input = e.target;
+  if (input.matches && input.matches('input.sp-name')) {
+    const p = M.people.get(input.dataset.id);
+    if (p && !cleanName(input.value)) input.value = p.name;
+    input.placeholder = '';
+  }
 });
 ui.list.addEventListener('focusout', () => {
   // Reorder rows that were kept still while typing
@@ -1912,14 +2235,8 @@ const testApi = {
   },
   chairXY: (side, idx) => { const g = chairGeom(side, idx); return screenOf(g.pos[0], 0.4, g.pos[1]); },
   waitingXY: () => screenOf((L.mat.x0 + L.mat.x1) / 2 + (L.mode === 'bottom' ? L.mat.x1 * 0.8 : 0), 0, L.mode === 'bottom' ? (L.mat.z0 + L.mat.z1) / 2 : L.mat.z1 - 0.3),
-  hitAt: (x, y) => {    // what a tap at (x, y) would hit
-    const rect = renderer.domElement.getBoundingClientRect();
-    const ndc = new THREE.Vector2(((x - rect.left) / rect.width) * 2 - 1, -((y - rect.top) / rect.height) * 2 + 1);
-    scene.updateMatrixWorld();
-    raycaster.setFromCamera(ndc, camera);
-    const onLabel = raycaster.intersectObjects(labelTargets, false);
-    const hits = onLabel.length ? onLabel : raycaster.intersectObjects(hitTargets, false);
-    return hits.length ? hits[0].object.userData : null;
-  },
+  hitAt: (x, y) => pickAt(x, y),   // what a tap at (x, y) would hit
+  hover: () => hover,
+  speed: () => speedMul,
 };
 window.ShareTimerSeating = { requestClose, _test: testApi };
