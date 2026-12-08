@@ -1,42 +1,59 @@
-/* 小組分享計時 v12 — 3D 排位子 page (Three.js, fully offline: ./vendor only, never a CDN)
+/* 小組分享計時 v13 — 3D 排位子 page (Three.js, fully offline: ./vendor only, never a CDN)
 
    Data
    - People live in localStorage 'shareTimer.v1' (shared with the timer, app.js):
-     { id, name, done, side, seat, gender? }. This page writes side / seat (order among the
-     people actually sitting on that side) and gender ('m' | 'f'; missing = not set).
-     Every other field (and any unknown one) is passed through untouched.
-   - Chairs per side (+ which chair each person sits on, so gaps survive a round trip) live
-     in 'shareTimer.seating.v1'. Empty chairs never reach the timer page.
+     { id, name, done, side, seat, gender? }. v13: the name list is edited HERE (右側「☰ 名單」
+     panel: add / rename / delete / 性別). `done` and any unknown field are passed through.
+     side / seat are the timer's projection of the SELECTED day (people still in the waiting
+     area get a temporary seat at the end of the side with the fewest people).
+   - v13 four-day seating memory: 'shareTimer.days.v1'
+       { version: 1, current: 1–4, days: { 1: { chairs, layout, savedAt } | null, … 4 } }
+     chairs = { 前, 右, 後, 左 } (0–12), layout = { [id]: [side, chairIndex] }.
+     A day without a record shows a copy of the nearest earlier saved day (nothing earlier →
+     everyone in the waiting area). Any seat / chair change saves the selected day at once.
+     Old data (v12 'shareTimer.seating.v1' + the sides in shareTimer.v1) becomes 第1天.
+   - 'shareTimer.seating.v1' (v12) is still written as a mirror of the selected day.
 
    Directions (same as the timer's seat chart, seen from the camera):
      前 = far edge, left → right · 右 = right edge, far → near (右1 top) ·
      後 = near edge, left → right (後1 leftmost) · 左 = left edge, far → near (左1 top).
-   World: +x = screen right, −z = far (screen top). */
+   World: +x = screen right, −z = far (screen top). The 講台 stands outside the 前 row. */
 
 import * as THREE from './vendor/three.module.min.js';
 
 const STORAGE_KEY = 'shareTimer.v1';
 const SEATING_KEY = 'shareTimer.seating.v1';
+const DAYS_KEY = 'shareTimer.days.v1';
+const DAY_COUNT = 4;
 const SIDES = ['前', '右', '後', '左'];
 const DEFAULT_CHAIRS = 3;
 const MAX_CHAIRS = 12;
+const MAX_NAME_LEN = 30;
 
 // ---------- Geometry constants (world units ≈ meters) ----------
 const SP = 1.1;          // chair spacing along a side
 const CD = 0.62;         // table edge → chair center
 const AISLE = 0.8;       // chair center → walking aisle (outer ring)
 const FRONT = 0.36;      // chair center → where a person stands (toward the table)
-const SEAT_BACK = 0.06;  // hips sit slightly behind the chair center
+const SEAT_BACK = 0.04;  // hips sit slightly behind the chair center
 const WSP_X = 1.05;      // waiting-area slot spacing (labels must not overlap)
 const WSP_Z = 0.9;
-const HIP_STAND = 0.86;
-const HIP_SIT = 0.5;
-const HEAD_Y = 0.8;      // head center above the hips
+const TABLE_Y = 0.64;    // table top (low: the little people are short)
+const CHAIR_Y = 0.34;    // chair seat top
+// Cute figure: round body, big round head, short arms and legs
+const HIP_STAND = 0.31;
+const HIP_SIT = 0.40;
+const HEAD_Y = 0.92;     // head center above the hips
+const LABEL_Y = 0.04;    // name tag at hip level: the round tummy, arms and face stay visible
+// 講台 (outside the 前 row, beyond the aisle)
+const POD_GAP = 0.4;     // aisle → platform front edge
+const POD_D = 1.3;       // platform depth
 const reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 const WALK_SPEED = reduceMotion ? 4.2 : 2.1;   // units / s
+const DAY_WALK = 1.7;                          // day switch: everyone walks a bit faster
 const POSE_TIME = reduceMotion ? 0.2 : 0.42;   // stand up / sit down
 
-const COLORS = { m: 0x3b82f6, f: 0xef4444, none: 0xe5e7eb };
+const COLORS = { m: 0x3b82f6, f: 0xef4444, none: 0xf1f5f9 };
 const LABEL_BORDER = { m: '#2563eb', f: '#dc2626', none: '#94a3b8' };
 
 // ---------- DOM ----------
@@ -45,11 +62,29 @@ const ui = {
   page: $('seatingPage'),
   stage: $('seatingStage'),
   hint: $('seatingHint'),
-  gender: $('seatingGender'),
+  days: $('seatingDays'),
   chairs: $('seatingChairs'),
   standAll: $('seatingStandAll'),
   toast: $('seatingToast'),
   error: $('seatingError'),
+  panelBtn: $('seatingPanelBtn'),
+  panelBtnLabel: $('seatingPanelBtnLabel'),
+  panel: $('seatingPanel'),
+  panelClose: $('seatingPanelClose'),
+  backdrop: $('seatingBackdrop'),
+  count: $('seatingCount'),
+  addForm: $('seatingAddForm'),
+  addInput: $('seatingAddInput'),
+  list: $('seatingList'),
+  empty: $('seatingEmpty'),
+  dayTitle: $('seatingDayTitle'),
+  dayStatus: $('seatingDayStatus'),
+  clearDay: $('seatingClearDay'),
+  confirm: $('seatingConfirm'),
+  confirmTitle: $('seatingConfirmTitle'),
+  confirmMsg: $('seatingConfirmMsg'),
+  confirmYes: $('seatingConfirmYes'),
+  confirmNo: $('seatingConfirmNo'),
 };
 
 // ---------- Storage ----------
@@ -67,66 +102,183 @@ function writeJSON(key, value) {
 }
 const isGender = (g) => g === 'm' || g === 'f';
 const isSide = (s) => SIDES.includes(s);
+const cleanName = (name) => String(name).replace(/\s+/g, ' ').trim().slice(0, MAX_NAME_LEN);
 
-// ---------- Model ----------
-const M = {
-  people: new Map(),                   // id → { id, name, gender }
-  chairs: { 前: DEFAULT_CHAIRS, 右: DEFAULT_CHAIRS, 後: DEFAULT_CHAIRS, 左: DEFAULT_CHAIRS },
-  occ: { 前: [], 右: [], 後: [], 左: [] }, // chair index → person id | null
-  waiting: [],                         // ids in the waiting area (arrival order)
-  slotOf: new Map(),                   // id → waiting slot index (kept while waiting)
-  selected: null,
-  changed: false,                      // seats moved since the last write-back
-};
+let idSeq = 0;
+function uid() {
+  return Date.now().toString(36) + '-s' + (idSeq++).toString(36) + '-' + Math.random().toString(36).slice(2, 7);
+}
 
-function loadModel() {
+// People from shareTimer.v1 (valid entries, first occurrence of each id).
+function readPeopleList() {
   const data = readJSON(STORAGE_KEY);
-  const list = (data && Array.isArray(data.people) ? data.people : [])
-    .filter((p) => p && typeof p === 'object' && typeof p.id === 'string' && p.id && typeof p.name === 'string');
+  const seen = new Set();
+  return (data && Array.isArray(data.people) ? data.people : [])
+    .filter((p) => {
+      if (!p || typeof p !== 'object' || typeof p.id !== 'string' || !p.id || typeof p.name !== 'string') return false;
+      if (seen.has(p.id)) return false;
+      seen.add(p.id);
+      return true;
+    });
+}
+
+// ---------- Four-day seating store ----------
+function cleanChairs(c) {
+  const out = {};
+  SIDES.forEach((s) => {
+    const n = Number(c && c[s]);
+    out[s] = Number.isInteger(n) && n >= 0 ? Math.min(n, MAX_CHAIRS) : DEFAULT_CHAIRS;
+  });
+  return out;
+}
+function cleanLayout(l) {
+  const out = {};
+  if (l && typeof l === 'object') {
+    Object.keys(l).forEach((id) => {
+      const v = l[id];
+      if (Array.isArray(v) && isSide(v[0]) && Number.isInteger(v[1]) && v[1] >= 0) out[id] = [v[0], v[1]];
+    });
+  }
+  return out;
+}
+function cleanRec(r) {
+  if (!r || typeof r !== 'object' || !r.chairs || typeof r.chairs !== 'object') return null;
+  return { chairs: cleanChairs(r.chairs), layout: cleanLayout(r.layout), savedAt: Number(r.savedAt) || 0 };
+}
+
+let D = null; // { current, days: { 1..4: rec | null } }
+
+function readDays() {
+  const d = readJSON(DAYS_KEY);
+  if (!d || typeof d !== 'object' || !d.days || typeof d.days !== 'object') return null;
+  const days = {};
+  for (let i = 1; i <= DAY_COUNT; i++) days[i] = cleanRec(d.days[i]);
+  const cur = Number(d.current);
+  return { current: Number.isInteger(cur) && cur >= 1 && cur <= DAY_COUNT ? cur : 1, days };
+}
+function writeDays() {
+  if (D) writeJSON(DAYS_KEY, { version: 1, current: D.current, days: D.days });
+}
+
+// v12 / v11 data → { chairs, occ, waiting }: the sides in shareTimer.v1 + the v12 chair
+// layout (shareTimer.seating.v1). Sides with more people than chairs grow to fit.
+function modelFromV1(list) {
   const cfg = readJSON(SEATING_KEY) || {};
   const savedChairs = cfg.chairs && typeof cfg.chairs === 'object' ? cfg.chairs : {};
   const savedLayout = cfg.layout && typeof cfg.layout === 'object' ? cfg.layout : {};
-
-  M.people = new Map();
-  M.waiting = [];
-  M.slotOf = new Map();
-  M.selected = null;
-  M.changed = false;
-
   const bySide = { 前: [], 右: [], 後: [], 左: [] };
-  const seen = new Set();
+  const waiting = [];
   list.forEach((p, i) => {
-    if (seen.has(p.id)) return;
-    seen.add(p.id);
-    M.people.set(p.id, { id: p.id, name: p.name.trim() || '成員', gender: isGender(p.gender) ? p.gender : null });
     if (isSide(p.side)) bySide[p.side].push({ id: p.id, seat: Number.isFinite(p.seat) ? p.seat : Infinity, i });
-    else M.waiting.push(p.id); // (the timer always saves a side; defensive only)
+    else waiting.push(p.id);
   });
-
+  const chairs = {};
+  const occ = {};
   SIDES.forEach((side) => {
     const members = bySide[side].sort((a, b) => a.seat - b.seat || a.i - b.i).map((x) => x.id);
     const saved = Number(savedChairs[side]);
-    // Old data with more people on a side than chairs: grow that side to fit.
-    const n = Math.max(members.length, Number.isInteger(saved) && saved >= 0 ? Math.min(saved, MAX_CHAIRS) : DEFAULT_CHAIRS);
-    M.chairs[side] = n;
-    M.occ[side] = new Array(n).fill(null);
-    // Re-use the saved chair of each person if it still matches this side's order;
+    const n = Math.min(MAX_CHAIRS, Math.max(members.length,
+      Number.isInteger(saved) && saved >= 0 ? Math.min(saved, MAX_CHAIRS) : DEFAULT_CHAIRS));
+    chairs[side] = n;
+    occ[side] = new Array(n).fill(null);
+    // Re-use each person's saved chair if it still matches this side's order;
     // otherwise pack them onto chairs 1..k in their saved order.
     const idx = members.map((id) => {
       const s = savedLayout[id];
       return Array.isArray(s) && s[0] === side && Number.isInteger(s[1]) ? s[1] : -1;
     });
     const ok = idx.every((v, k) => v >= 0 && v < n && (k === 0 || v > idx[k - 1]));
-    members.forEach((id, k) => { M.occ[side][ok ? idx[k] : k] = id; });
+    members.forEach((id, k) => {
+      const at = ok ? idx[k] : k;
+      if (at < n) occ[side][at] = id; else waiting.push(id);
+    });
   });
-  M.waiting.forEach((id) => M.slotOf.set(id, freeSlot()));
-  saveCfg();
+  return { chairs, occ, waiting };
 }
 
-function saveCfg() {
+function recOf(chairs, occ) {
   const layout = {};
-  SIDES.forEach((side) => M.occ[side].forEach((id, i) => { if (id) layout[id] = [side, i]; }));
-  writeJSON(SEATING_KEY, { version: 1, chairs: { ...M.chairs }, layout });
+  SIDES.forEach((side) => occ[side].forEach((id, i) => { if (id) layout[id] = [side, i]; }));
+  return { chairs: { ...chairs }, layout, savedAt: Date.now() };
+}
+
+// First v13 run: today's seats (v12 data) become 第1天. Needs shareTimer.v1 to exist
+// (a fresh install writes it when 排位子 opens), so it is also called from open().
+function ensureDays() {
+  if (D) return;
+  D = readDays();
+  if (D) return;
+  if (readJSON(STORAGE_KEY) === null) return;
+  const m = modelFromV1(readPeopleList());
+  D = { current: 1, days: { 1: recOf(m.chairs, m.occ), 2: null, 3: null, 4: null } };
+  writeDays();
+}
+
+// Nearest saved day at or before n.
+function sourceDay(n) {
+  for (let k = n; k >= 1; k--) if (D.days[k]) return k;
+  return 0;
+}
+
+// ---------- Model ----------
+const M = {
+  people: new Map(),                   // id → { id, name, gender } (list order)
+  chairs: { 前: DEFAULT_CHAIRS, 右: DEFAULT_CHAIRS, 後: DEFAULT_CHAIRS, 左: DEFAULT_CHAIRS },
+  occ: { 前: [], 右: [], 後: [], 左: [] }, // chair index → person id | null
+  waiting: [],                         // ids in the waiting area (arrival order)
+  slotOf: new Map(),                   // id → waiting slot index (kept while waiting)
+  selected: null,
+  changed: false,                      // seats moved by the last action (→ save the day)
+};
+
+function modelFromRec(rec) {
+  const chairs = { ...rec.chairs };
+  const occ = {};
+  SIDES.forEach((s) => { occ[s] = new Array(chairs[s]).fill(null); });
+  const waiting = [];
+  M.people.forEach((p, id) => {
+    const v = rec.layout[id];
+    if (v && v[1] < chairs[v[0]] && !occ[v[0]][v[1]]) occ[v[0]][v[1]] = id;
+    else waiting.push(id); // added after that day was saved (or lost their chair)
+  });
+  return { chairs, occ, waiting };
+}
+
+// No saved day at or before this one: everyone starts in the waiting area.
+function modelEmpty() {
+  const per = Math.min(MAX_CHAIRS, Math.max(DEFAULT_CHAIRS, Math.ceil(M.people.size / 4)));
+  const chairs = {};
+  const occ = {};
+  SIDES.forEach((s) => { chairs[s] = per; occ[s] = new Array(per).fill(null); });
+  return { chairs, occ, waiting: Array.from(M.people.keys()) };
+}
+
+function modelForDay(n) {
+  const k = sourceDay(n);
+  return k ? modelFromRec(D.days[k]) : modelEmpty();
+}
+
+function setModel(next, keepSlots) {
+  const oldSlots = M.slotOf;
+  M.chairs = next.chairs;
+  M.occ = next.occ;
+  M.waiting = next.waiting.slice();
+  M.slotOf = new Map();
+  M.selected = null;
+  M.changed = false;
+  if (keepSlots) M.waiting.forEach((id) => { if (keepSlots.has(id) && oldSlots.has(id)) M.slotOf.set(id, oldSlots.get(id)); });
+  M.waiting.forEach((id) => { if (!M.slotOf.has(id)) M.slotOf.set(id, freeSlot()); });
+}
+
+function loadModel() {
+  ensureDays();
+  if (!D) D = { current: 1, days: { 1: null, 2: null, 3: null, 4: null } };
+  M.people = new Map();
+  readPeopleList().forEach((p) => {
+    M.people.set(p.id, { id: p.id, name: cleanName(p.name) || '成員', gender: isGender(p.gender) ? p.gender : null });
+  });
+  M.slotOf = new Map();
+  setModel(modelForDay(D.current));
 }
 
 function locate(id) {
@@ -161,49 +313,59 @@ function removeWaiting(id) {
   M.waiting = M.waiting.filter((x) => x !== id);
   M.slotOf.delete(id);
 }
+const freeChairCount = () => SIDES.reduce((a, s) => a + M.occ[s].filter((x) => !x).length, 0);
 
 const notify = () => window.dispatchEvent(new CustomEvent('sharetimer:people-changed'));
 
-// Write side / seat (+ gender) back into shareTimer.v1. Only when nobody is waiting:
-// the timer's data model has no "no seat" state.
-function commit() {
-  if (M.waiting.length) return false;
+// Write the list (names, gender) + the selected day's seats into shareTimer.v1 so the timer
+// always shows the selected day. The timer has no "no seat" state: anyone still waiting gets
+// a temporary seat at the end of the side with the fewest people (回計時 is blocked until
+// everyone really has a seat, so normally nobody is waiting here).
+function writePeople() {
   const data = readJSON(STORAGE_KEY);
-  const base = data && typeof data === 'object' ? data : { version: 1 };
+  const base = data && typeof data === 'object' && !Array.isArray(data) ? data : { version: 1 };
   const stored = Array.isArray(base.people) ? base.people.filter((p) => p && typeof p === 'object') : [];
   const byId = new Map(stored.map((p) => [p.id, p]));
-  const out = [];
-  const used = new Set();
-  SIDES.forEach((side) => {
-    let k = 0;
-    M.occ[side].forEach((id) => {
-      if (!id) return;
-      const person = M.people.get(id);
-      const o = { ...(byId.get(id) || { id, name: person.name, done: false }), side, seat: ++k };
-      if (isGender(person.gender)) o.gender = person.gender; else delete o.gender;
-      out.push(o);
-      used.add(id);
-    });
+  const counts = { 前: 0, 右: 0, 後: 0, 左: 0 };
+  const rows = [];
+  const placed = new Set();
+  SIDES.forEach((side) => M.occ[side].forEach((id) => {
+    if (id && M.people.has(id)) { rows.push([id, side, ++counts[side]]); placed.add(id); }
+  }));
+  const rest = M.waiting.filter((id) => M.people.has(id) && !placed.has(id));
+  M.people.forEach((p, id) => { if (!placed.has(id) && !rest.includes(id)) rest.push(id); });
+  rest.forEach((id) => {
+    let best = SIDES[0];
+    SIDES.forEach((s) => { if (counts[s] < counts[best]) best = s; });
+    rows.push([id, best, ++counts[best]]);
   });
-  stored.forEach((p) => { if (!used.has(p.id)) out.push(p); }); // (not on this page: keep as is)
-  base.people = out;
+  rows.sort((a, b) => SIDES.indexOf(a[1]) - SIDES.indexOf(b[1]) || a[2] - b[2]);
+  base.people = rows.map(([id, side, seat]) => {
+    const person = M.people.get(id);
+    const o = { ...(byId.get(id) || { done: false }), id, name: person.name, side, seat };
+    if (typeof o.done !== 'boolean') o.done = false;
+    if (isGender(person.gender)) o.gender = person.gender; else delete o.gender;
+    return o;
+  });
   if (base.version === undefined) base.version = 1;
   writeJSON(STORAGE_KEY, base);
-  saveCfg();
-  M.changed = false;
+  // v12 mirror (chairs + who sits where) of the selected day
+  const rec = recOf(M.chairs, M.occ);
+  writeJSON(SEATING_KEY, { version: 1, chairs: rec.chairs, layout: rec.layout });
   notify();
-  return true;
 }
 
-// Gender is saved right away (even while someone is still waiting).
-function saveGender(id, gender) {
-  const data = readJSON(STORAGE_KEY);
-  if (!data || !Array.isArray(data.people)) return;
-  const p = data.people.find((x) => x && x.id === id);
-  if (!p) return;
-  if (isGender(gender)) p.gender = gender; else delete p.gender;
-  writeJSON(STORAGE_KEY, data);
-  notify();
+// Save the selected day's chairs + seats (called on every change).
+function saveDay() {
+  if (!D) return;
+  D.days[D.current] = recOf(M.chairs, M.occ);
+  writeDays();
+}
+
+function persistSeats() {
+  M.changed = false;
+  saveDay();
+  writePeople();
 }
 
 // ---------- Layout ----------
@@ -236,6 +398,9 @@ function computeLayout() {
     L.mat = { x0: L.RX + 0.3, x1: L.RX + 0.85 + (cols - 1) * WSP_X + 0.5, z0: -halfH, z1: halfH };
   }
 }
+
+// 講台 platform: centered on the 前 side, beyond the aisle.
+function podiumZ() { return -(L.RZ + POD_GAP + POD_D / 2); }
 
 // Chair k (0-based) on a side: position, inward (toward the table), lateral direction.
 function chairGeom(side, k) {
@@ -321,6 +486,7 @@ let table;
 let rug;
 let mat;
 let matLabel;
+let podium;
 let labelWidth = 0.95;
 
 const geo = {};
@@ -332,19 +498,19 @@ function stageAspect() {
   return w / Math.max(1, h);
 }
 
-// Several boxes merged into one geometry (one draw call per chair).
-function mergedBoxes(specs) {
+// Several geometries merged into one (position + normal only): one draw call.
+function mergeGeos(list) {
   const pos = [];
   const nor = [];
   const idx = [];
   let off = 0;
-  specs.forEach(([w, h, d, x, y, z]) => {
-    const g = new THREE.BoxGeometry(w, h, d);
-    g.translate(x, y, z);
-    pos.push(...g.attributes.position.array);
+  list.forEach((g) => {
+    const p = g.attributes.position;
+    pos.push(...p.array);
     nor.push(...g.attributes.normal.array);
-    g.index.array.forEach((i) => idx.push(i + off));
-    off += g.attributes.position.count;
+    if (g.index) g.index.array.forEach((i) => idx.push(i + off));
+    else for (let i = 0; i < p.count; i++) idx.push(i + off);
+    off += p.count;
     g.dispose();
   });
   const out = new THREE.BufferGeometry();
@@ -352,6 +518,9 @@ function mergedBoxes(specs) {
   out.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3));
   out.setIndex(idx);
   return out;
+}
+function mergedBoxes(specs) {
+  return mergeGeos(specs.map(([w, h, d, x, y, z]) => new THREE.BoxGeometry(w, h, d).translate(x, y, z)));
 }
 
 function textTexture(draw, w, h) {
@@ -365,10 +534,12 @@ function textTexture(draw, w, h) {
   return t;
 }
 
+const FONT = '-apple-system, "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", sans-serif';
+
 function flatText(text, size, color) {
   const tex = textTexture((g, w, h) => {
     g.fillStyle = color;
-    g.font = '700 ' + Math.round(h * 0.78) + 'px -apple-system, "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", sans-serif';
+    g.font = '700 ' + Math.round(h * 0.78) + 'px ' + FONT;
     g.textAlign = 'center';
     g.textBaseline = 'middle';
     g.fillText(text, w / 2, h / 2 + h * 0.04);
@@ -379,13 +550,50 @@ function flatText(text, size, color) {
   return m;
 }
 
+// 講台: a low platform + a lectern whose front (facing the room / camera) reads 「講台」.
+// Not in hitTargets: it never takes a tap from the 前 row.
+function makePodium() {
+  const g = new THREE.Group();
+  const dark = new THREE.MeshLambertMaterial({ color: 0x6b3f1d });
+  const wood = new THREE.MeshLambertMaterial({ color: 0xa8662f });
+  const platform = new THREE.Mesh(new THREE.BoxGeometry(2.8, 0.14, POD_D), dark);
+  platform.position.y = 0.07;
+  g.add(platform);
+  const body = new THREE.Mesh(new THREE.BoxGeometry(1.3, 0.92, 0.6), wood);
+  body.position.set(0, 0.14 + 0.46, -0.05);
+  g.add(body);
+  const top = new THREE.Mesh(new THREE.BoxGeometry(1.45, 0.07, 0.76), dark);
+  top.position.set(0, 0.14 + 0.92 + 0.03, -0.05);
+  top.rotation.x = 0.12;
+  g.add(top);
+  const sign = new THREE.Mesh(new THREE.PlaneGeometry(1.16, 0.6), new THREE.MeshBasicMaterial({
+    map: textTexture((c, w, h) => {
+      c.fillStyle = '#991b1b';
+      c.beginPath();
+      if (c.roundRect) c.roundRect(4, 4, w - 8, h - 8, 26); else c.rect(4, 4, w - 8, h - 8);
+      c.fill();
+      c.lineWidth = 8;
+      c.strokeStyle = '#fde68a';
+      c.stroke();
+      c.fillStyle = '#fff7ed';
+      c.font = '800 ' + Math.round(h * 0.62) + 'px ' + FONT;
+      c.textAlign = 'center';
+      c.textBaseline = 'middle';
+      c.fillText('講台', w / 2, h / 2 + h * 0.04);
+    }, 256, 132),
+  }));
+  sign.position.set(0, 0.14 + 0.47, -0.05 + 0.301);
+  g.add(sign);
+  return g;
+}
+
 function initGL() {
   if (renderer || glFailed) return !!renderer;
   try {
     renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'default' });
   } catch (e) {
     glFailed = true;
-    ui.error.textContent = '這台裝置無法顯示 3D 畫面（WebGL 無法使用）。請按「回計時」，改用「編輯名單」排座位。';
+    ui.error.textContent = '這台裝置無法顯示 3D 畫面（WebGL 無法使用）。名單仍可在右上角「☰ 名單」編輯；請按「回計時」。';
     ui.error.hidden = false;
     return false;
   }
@@ -393,7 +601,7 @@ function initGL() {
   const canvas = renderer.domElement;
   canvas.className = 'seating-canvas';
   canvas.setAttribute('role', 'img');
-  canvas.setAttribute('aria-label', '3D 座位：中間是桌子，四邊是前、右、後、左的椅子；點人再點位子就能換位子');
+  canvas.setAttribute('aria-label', '3D 座位：中間是桌子，四邊是前、右、後、左的椅子，前面外側是講台；點人再點位子就能換位子');
   ui.stage.prepend(canvas);
 
   scene = new THREE.Scene();
@@ -401,43 +609,47 @@ function initGL() {
   camera = new THREE.PerspectiveCamera(28, 1, 0.1, 300); // narrow: the near edge isn't blown up
   raycaster = new THREE.Raycaster();
 
-  scene.add(new THREE.HemisphereLight(0xffffff, 0x3b4a61, 2.1));
-  const sun = new THREE.DirectionalLight(0xffffff, 1.7);
+  scene.add(new THREE.HemisphereLight(0xffffff, 0x3b4a61, 2.2));
+  const sun = new THREE.DirectionalLight(0xffffff, 1.6);
   sun.position.set(3, 9, 6);
   scene.add(sun);
 
-  // Shared geometries / materials (12 people × ~10 meshes stays cheap on an iPad)
-  geo.head = new THREE.SphereGeometry(0.2, 20, 14);
-  geo.torso = new THREE.CylinderGeometry(0.16, 0.2, 0.56, 16);
-  geo.torso.translate(0, 0.28, 0);
-  geo.leg = new THREE.CylinderGeometry(0.075, 0.065, 0.43, 10);
-  geo.leg.translate(0, -0.215, 0);          // pivot at the top (hip / knee)
-  geo.arm = new THREE.CylinderGeometry(0.06, 0.05, 0.48, 10);
-  geo.arm.translate(0, -0.24, 0);           // pivot at the shoulder
-  geo.hand = new THREE.SphereGeometry(0.065, 10, 8);
-  geo.hit = new THREE.CylinderGeometry(0.38, 0.38, 1.95, 8);
-  geo.hit.translate(0, 0.975, 0);
-  geo.shadow = new THREE.CircleGeometry(0.32, 20);
+  // Shared geometries / materials (16 people × 8 small meshes stays cheap on an iPad)
+  geo.body = new THREE.CapsuleGeometry(0.29, 0.16, 6, 16);  // round tummy, 0.74 tall
+  geo.body.translate(0, 0.32, 0);                            // hips at −0.05 … 0.69
+  geo.head = new THREE.SphereGeometry(0.31, 22, 16);         // big round head
+  geo.arm = new THREE.CapsuleGeometry(0.07, 0.13, 4, 8);     // short arm, pivot at the shoulder
+  geo.arm.translate(0, -0.135, 0);
+  geo.leg = new THREE.CapsuleGeometry(0.09, 0.12, 4, 10);    // short leg, pivot at the hip
+  geo.leg.translate(0, -0.15, 0);
+  geo.eyes = mergeGeos([-1, 1].map((s) => new THREE.SphereGeometry(0.045, 10, 8).translate(0.11 * s, 0.04, 0.285)));
+  geo.cheeks = mergeGeos([-1, 1].map((s) => new THREE.SphereGeometry(0.055, 10, 8).scale(1, 0.7, 0.5).translate(0.19 * s, -0.05, 0.235)));
+  geo.hit = new THREE.CylinderGeometry(0.4, 0.4, 1.75, 8);
+  geo.hit.translate(0, 0.875, 0);
+  geo.shadow = new THREE.CircleGeometry(0.34, 20);
   geo.shadow.rotateX(-Math.PI / 2);
-  geo.ring = new THREE.RingGeometry(0.38, 0.52, 40);
+  geo.ring = new THREE.RingGeometry(0.4, 0.54, 40);
   geo.ring.rotateX(-Math.PI / 2);
-  // Chair, facing +z (the person faces +z; the backrest is at −z)
+  // Chair (low, for the short little people), facing +z (backrest at −z)
+  const sy = CHAIR_Y - 0.03;
   geo.chair = mergedBoxes([
-    [0.5, 0.06, 0.48, 0, 0.44, 0],            // seat
-    [0.5, 0.48, 0.05, 0, 0.71, -0.215],       // backrest
-    [0.05, 0.42, 0.05, -0.21, 0.21, -0.2],    // legs
-    [0.05, 0.42, 0.05, 0.21, 0.21, -0.2],
-    [0.05, 0.42, 0.05, -0.21, 0.21, 0.2],
-    [0.05, 0.42, 0.05, 0.21, 0.21, 0.2],
+    [0.5, 0.06, 0.48, 0, sy, 0],                   // seat
+    [0.5, 0.44, 0.05, 0, sy + 0.25, -0.215],       // backrest
+    [0.05, sy, 0.05, -0.21, sy / 2, -0.2],         // legs
+    [0.05, sy, 0.05, 0.21, sy / 2, -0.2],
+    [0.05, sy, 0.05, -0.21, sy / 2, 0.2],
+    [0.05, sy, 0.05, 0.21, sy / 2, 0.2],
   ]);
-  geo.chairHit = new THREE.BoxGeometry(0.9, 1.2, 0.9);
-  geo.chairHit.translate(0, 0.6, 0);
+  geo.chairHit = new THREE.BoxGeometry(0.9, 1.1, 0.9);
+  geo.chairHit.translate(0, 0.55, 0);
 
   mats.body = {
     m: new THREE.MeshLambertMaterial({ color: COLORS.m }),
     f: new THREE.MeshLambertMaterial({ color: COLORS.f }),
     none: new THREE.MeshLambertMaterial({ color: COLORS.none }),
   };
+  mats.eye = new THREE.MeshBasicMaterial({ color: 0x111827 });
+  mats.cheek = new THREE.MeshBasicMaterial({ color: 0xf9a8d4 });
   mats.chair = new THREE.MeshLambertMaterial({ color: 0x9a6b3f });
   mats.hit = new THREE.MeshBasicMaterial({ visible: false });
   mats.shadow = new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.28, depthWrite: false });
@@ -456,21 +668,24 @@ function initGL() {
   table = new THREE.Group();
   const wood = new THREE.MeshLambertMaterial({ color: 0xc8955c });
   table.top = new THREE.Mesh(new THREE.BoxGeometry(1, 0.07, 1), wood);
-  table.top.position.y = 0.745;
+  table.top.position.y = TABLE_Y - 0.035;
   table.add(table.top);
   table.legs = [0, 1, 2, 3].map(() => {
-    const leg = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.71, 0.09), wood);
-    leg.position.y = 0.355;
+    const leg = new THREE.Mesh(new THREE.BoxGeometry(0.09, TABLE_Y - 0.07, 0.09), wood);
+    leg.position.y = (TABLE_Y - 0.07) / 2;
     table.add(leg);
     return leg;
   });
   table.labels = SIDES.map((side) => {
     const t = flatText(side, 0.34, 'rgba(92, 52, 20, 0.85)');
-    t.position.y = 0.785;
+    t.position.y = TABLE_Y + 0.005;
     table.add(t);
     return t;
   });
   scene.add(table);
+
+  podium = makePodium();
+  scene.add(podium);
 
   // Waiting area (等候區)
   mat = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshLambertMaterial({ color: 0x4b3a1e }));
@@ -518,33 +733,33 @@ function makeFigure(person) {
   root.add(ring);
 
   const meshes = [];
-  const mesh = (g, parent, x, y, z) => {
-    const m = new THREE.Mesh(g, body);
-    m.position.set(x, y, z);
-    parent.add(m);
-    meshes.push(m);
-    return m;
+  const mesh = (g, parent, x, y, z, m) => {
+    const o = new THREE.Mesh(g, m || body);
+    o.position.set(x, y, z);
+    parent.add(o);
+    if (!m) meshes.push(o);
+    return o;
   };
-  mesh(geo.torso, hips, 0, 0, 0);
-  mesh(geo.head, hips, 0, HEAD_Y, 0);
-  const limb = (x, y, isArm) => {
+  mesh(geo.body, hips, 0, 0, 0);
+  const head = new THREE.Group();
+  head.position.y = HEAD_Y;
+  hips.add(head);
+  mesh(geo.head, head, 0, 0, 0);
+  mesh(geo.eyes, head, 0, 0, 0, mats.eye);
+  mesh(geo.cheeks, head, 0, 0, 0, mats.cheek);
+  const limb = (x, y, g) => {
     const pivot = new THREE.Group();
     pivot.position.set(x, y, 0);
     hips.add(pivot);
-    mesh(isArm ? geo.arm : geo.leg, pivot, 0, 0, 0);
-    if (isArm) { mesh(geo.hand, pivot, 0, -0.5, 0); return { pivot }; }
-    const knee = new THREE.Group();
-    knee.position.y = -0.43;
-    pivot.add(knee);
-    mesh(geo.leg, knee, 0, 0, 0);
-    return { pivot, knee };
+    mesh(g, pivot, 0, 0, 0);
+    return pivot;
   };
-  const armL = limb(-0.25, 0.5, true);
-  const armR = limb(0.25, 0.5, true);
-  const legL = limb(-0.1, -0.01, false);
-  const legR = limb(0.1, -0.01, false);
+  const armL = limb(-0.3, 0.5, geo.arm);
+  const armR = limb(0.3, 0.5, geo.arm);
+  const legL = limb(-0.12, 0.02, geo.leg);
+  const legR = limb(0.12, 0.02, geo.leg);
 
-  // Name on the face: a camera-facing label drawn over the head (always readable)
+  // Name tag on the tummy: a camera-facing label drawn over everything (always readable)
   const canvas = document.createElement('canvas');
   canvas.width = 320;
   canvas.height = 128;
@@ -552,7 +767,7 @@ function makeFigure(person) {
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.anisotropy = 4;
   const label = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, depthTest: false, depthWrite: false, transparent: true }));
-  label.position.set(0, HEAD_Y - 0.02, 0);
+  label.position.set(0, LABEL_Y, 0);
   label.renderOrder = 10;
   label.userData = { kind: 'person', id: person.id };
   hips.add(label);
@@ -564,12 +779,11 @@ function makeFigure(person) {
   hitTargets.push(hit);
 
   scene.add(root);
-  const f = {
-    id: person.id, root, hips, ring, meshes, armL, armR, legL, legR, label, canvas, tex, hit,
+  return {
+    id: person.id, root, hips, head, ring, meshes, armL, armR, legL, legR, label, canvas, tex, hit,
     pos: [0, 0], heading: 0, sit: 0, walk: 0, phase: 0,
-    queue: [], cur: null, labelKey: '',
+    queue: [], cur: null, labelKey: '', fromChair: null,
   };
-  return f;
 }
 
 function disposeFigure(f) {
@@ -595,13 +809,13 @@ function drawLabel(f, person, seat, selected) {
   g.beginPath();
   if (g.roundRect) g.roundRect(pad, pad, W - 2 * pad, H - 2 * pad, r);
   else g.rect(pad, pad, W - 2 * pad, H - 2 * pad);
-  g.fillStyle = selected ? '#fde047' : 'rgba(255, 255, 255, 0.94)';
+  g.fillStyle = selected ? '#fde047' : 'rgba(255, 255, 255, 0.95)';
   g.fill();
   g.lineWidth = 8;
   g.strokeStyle = LABEL_BORDER[person.gender || 'none'];
   g.stroke();
 
-  const font = (px) => '700 ' + px + 'px -apple-system, "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", sans-serif';
+  const font = (px) => '700 ' + px + 'px ' + FONT;
   g.textAlign = 'center';
   g.textBaseline = 'middle';
   let size = 60;
@@ -622,6 +836,7 @@ function drawLabel(f, person, seat, selected) {
 }
 
 function setFigureColor(f, gender) {
+  if (!f) return;
   const m = mats.body[gender || 'none'];
   f.meshes.forEach((mesh) => { mesh.material = m; });
 }
@@ -629,21 +844,20 @@ function setFigureColor(f, gender) {
 function applyPose(f) {
   const s = f.sit;
   const w = f.walk;
-  const swing = Math.sin(f.phase) * 0.6 * w;
-  const lift = (x) => Math.max(0, x) * 0.7 * w;
+  const sn = Math.sin(f.phase);
+  const swing = sn * 0.75 * w;
   f.root.position.set(f.pos[0], 0, f.pos[1]);
   f.root.rotation.y = f.heading;
-  f.hips.position.y = HIP_STAND + (HIP_SIT - HIP_STAND) * s + Math.abs(Math.sin(f.phase)) * 0.03 * w;
-  f.legL.pivot.rotation.x = -1.5 * s + swing;
-  f.legR.pivot.rotation.x = -1.5 * s - swing;
-  f.legL.knee.rotation.x = 1.5 * s + lift(-Math.sin(f.phase));
-  f.legR.knee.rotation.x = 1.5 * s + lift(Math.sin(f.phase));
-  f.armL.pivot.rotation.x = -0.75 * s - swing * 0.9;
-  f.armR.pivot.rotation.x = -0.75 * s + swing * 0.9;
-  f.armL.pivot.rotation.z = -0.08;
-  f.armR.pivot.rotation.z = 0.08;
+  f.hips.position.y = HIP_STAND + (HIP_SIT - HIP_STAND) * s + Math.abs(sn) * 0.05 * w;
+  f.hips.rotation.z = sn * 0.07 * w;                    // little waddle
+  f.head.rotation.z = -sn * 0.05 * w;
+  f.legL.rotation.x = -1.45 * s + swing;
+  f.legR.rotation.x = -1.45 * s - swing;
+  f.armL.rotation.x = -0.55 * s - swing * 1.1;
+  f.armR.rotation.x = -0.55 * s + swing * 1.1;
+  f.armL.rotation.z = -0.38;                            // stubby arms stick out a bit
+  f.armR.rotation.z = 0.38;
   f.label.scale.set(labelWidth, labelWidth * 0.4, 1);
-  f.hit.scale.y = 1 - 0.2 * s;   // seated: head top ≈ 1.5 (keeps the neighbour tappable)
 }
 
 // Where a person is when nothing is moving (from the model).
@@ -690,7 +904,7 @@ function departure(f) {
 }
 
 // Plan a walk to a chair ({side, idx}) or to the waiting area ({wait: true}).
-function planWalk(f, dest, delay) {
+function planWalk(f, dest, delay, speed) {
   const acts = [];
   if (delay) acts.push({ t: 'wait', dur: delay });
   const dep = departure(f);
@@ -718,7 +932,7 @@ function planWalk(f, dest, delay) {
   }
   pts.push(...ringPath(r1, r2), r2, ...tail);
   const clean = pts.filter((p, i) => i === 0 || Math.hypot(p[0] - pts[i - 1][0], p[1] - pts[i - 1][1]) > 0.01);
-  acts.push({ t: 'walk', pts: clean }, ...end, { t: 'rest' });
+  acts.push({ t: 'walk', pts: clean, speed: speed || 1 }, ...end, { t: 'rest' });
   f.queue.push(...acts);
 }
 
@@ -765,22 +979,23 @@ function stepFigure(f, dt) {
       const dx = target[0] - f.pos[0];
       const dz = target[1] - f.pos[1];
       const dist = Math.hypot(dx, dz);
+      const speed = WALK_SPEED * (a.speed || 1);
       f.walk = Math.min(1, f.walk + dt * 5);
       if (dist > 1e-4) {
         const want = Math.atan2(dx, dz);
         const d = angleDiff(f.heading, want);
         f.heading += Math.sign(d) * Math.min(Math.abs(d), dt * 12);
       }
-      const can = WALK_SPEED * budget;
+      const can = speed * budget;
       if (can >= dist) {
         f.pos = target.slice();
-        f.phase += dist * 5.2;
-        budget -= dist / WALK_SPEED;
+        f.phase += dist * 7;
+        budget -= dist / speed;
         a.i++;
         if (a.i >= a.pts.length) f.cur = null;
       } else {
         f.pos = [f.pos[0] + (dx / dist) * can, f.pos[1] + (dz / dist) * can];
-        f.phase += can * 5.2;
+        f.phase += can * 7;
         budget = 0;
       }
     } else if (a.t === 'rest') {
@@ -830,7 +1045,7 @@ function deselect() {
 function markFrom(id) {
   const f = figureOf(id);
   const loc = locate(id);
-  f.fromChair = loc.kind === 'chair' ? chairGeom(loc.side, loc.idx) : null;
+  if (f) f.fromChair = loc.kind === 'chair' ? chairGeom(loc.side, loc.idx) : null;
   return loc;
 }
 
@@ -879,7 +1094,7 @@ function standAll() {
       k++;
     });
   });
-  if (k) M.changed = true;
+  if (k) persistSeats();
   kick();
   refresh();
 }
@@ -922,6 +1137,7 @@ function onTap(clientX, clientY) {
   } else if (hit.kind === 'person') onPerson(hit.id);
   else if (hit.kind === 'chair') onChair(hit.side, hit.idx);
   else if (hit.kind === 'waiting') onWaitingArea();
+  if (M.changed) persistSeats();  // the selected day is saved at once
   kick();
   refresh();
 }
@@ -944,26 +1160,136 @@ function changeChairs(side, delta) {
     }
     M.chairs[side] = n - 1;
     M.occ[side].pop();
-    if (out) {
-      addWaiting(out);
-      M.changed = true;
-    }
+    if (out) addWaiting(out);
     relayout(out);
     if (out) planWalk(figureOf(out), { wait: true }, 0);
   }
-  saveCfg();
+  persistSeats();
   kick();
   refresh();
 }
 
-function setGender(gender) {
-  const id = M.selected;
-  if (!id) return;
+// ---------- Days ----------
+// Replace the seating with another day's. Same chairs on every side → the people who change
+// seats stand up and walk there (a bit faster than usual); otherwise the room is rebuilt at
+// once. While anyone walks, taps / chair buttons / day buttons are blocked (busy()).
+function applyModel(next) {
+  if (M.selected) {
+    const f = figureOf(M.selected);
+    M.selected = null;
+    if (f && !f.cur && !f.queue.length) placeAtRest(f);
+  }
+  const before = new Map();
+  M.people.forEach((p, id) => before.set(id, locate(id)));
+  const from = new Map();
+  if (renderer) before.forEach((loc, id) => from.set(id, loc.kind === 'chair' ? chairGeom(loc.side, loc.idx) : null));
+  const same = SIDES.every((s) => M.chairs[s] === next.chairs[s]);
+  const stillWaiting = new Set(next.waiting.filter((id) => before.get(id) && before.get(id).kind === 'wait'));
+  setModel(next, stillWaiting);
+  if (!renderer) return;
+  if (same) {
+    computeLayout();
+    let k = 0;
+    figures.forEach((f) => {
+      const a = before.get(f.id);
+      const b = locate(f.id);
+      if (!a || (a.kind === 'wait' && b.kind === 'wait') ||
+          (a.kind === 'chair' && b.kind === 'chair' && a.side === b.side && a.idx === b.idx)) return;
+      f.fromChair = from.get(f.id);
+      planWalk(f, b.kind === 'chair' ? { side: b.side, idx: b.idx } : { wait: true },
+        k * (reduceMotion ? 0.02 : 0.07), DAY_WALK);
+      k++;
+    });
+  } else {
+    figures.forEach((f) => { f.queue.length = 0; f.cur = null; f.fromChair = null; });
+  }
+  relayout(); // everyone not walking goes straight to their spot
+  kick();
+}
+
+function switchDay(n) {
+  if (!D || n === D.current || n < 1 || n > DAY_COUNT) return;
+  if (busy()) { showToast('請等大家走到位子再換天', 1800, 'info'); return; }
+  D.current = n;
+  writeDays();
+  applyModel(modelForDay(n));
+  writePeople();  // the timer follows the selected day
+  refresh();
+}
+
+async function clearDay() {
+  if (!D || !D.days[D.current]) return;
+  if (busy()) { showToast('請等大家走到位子再清除', 1800, 'info'); return; }
+  const n = D.current;
+  const k = sourceDay(n - 1);
+  const ok = await askConfirm('確定清除第' + n + '天的座位記錄？',
+    k ? '清除後，第' + n + '天會改用第' + k + '天的安排。名單不會改變。'
+      : '清除後，第' + n + '天所有人會先站到等候區，再重新安排位子。名單不會改變。',
+    '清除');
+  if (!ok || !D.days[n] || D.current !== n) return;
+  if (busy()) { showToast('請等大家走到位子再清除', 1800, 'info'); return; }
+  D.days[n] = null;
+  writeDays();
+  applyModel(modelForDay(n));
+  writePeople();
+  refresh();
+  showToast('已清除第' + n + '天的記錄', 1800, 'info');
+}
+
+// ---------- Name list (右側「☰ 名單」 panel) ----------
+function addPerson(name) {
+  const n = cleanName(name) || '成員 ' + (M.people.size + 1);
+  const p = { id: uid(), name: n, gender: null };
+  M.people.set(p.id, p);
+  addWaiting(p.id);            // new members start in the waiting area (on every day)
+  if (renderer) {
+    const f = makeFigure(p);
+    figures.set(p.id, f);
+    relayout();                // (walking people keep walking; the new one appears at its slot)
+  }
+  writePeople();
+  refresh();
+  return p;
+}
+
+function renamePerson(id, value) {
   const p = M.people.get(id);
+  const n = cleanName(value);
+  if (!p || !n || n === p.name) return;
+  p.name = n;
+  writePeople();
+  refresh();
+}
+
+function setGender(id, gender) {
+  const p = M.people.get(id);
+  if (!p) return;
   p.gender = isGender(gender) ? gender : null;
   setFigureColor(figureOf(id), p.gender);
-  saveGender(id, p.gender);
+  writePeople();
   refresh();
+}
+
+async function deletePerson(id) {
+  const p = M.people.get(id);
+  if (!p) return;
+  if (busy()) { showToast('請等大家走到位子再刪除', 1800, 'info'); return; }
+  const ok = await askConfirm('確定刪除「' + p.name + '」？', '會從名單和四天的座位記錄中移除。', '刪除');
+  if (!ok || !M.people.has(id)) return;
+  if (busy()) { showToast('請等大家走到位子再刪除', 1800, 'info'); return; }
+  const loc = locate(id);
+  if (loc.kind === 'chair') M.occ[loc.side][loc.idx] = null;
+  removeWaiting(id);
+  if (M.selected === id) M.selected = null;
+  M.people.delete(id);
+  const f = figureOf(id);
+  if (f) { disposeFigure(f); figures.delete(id); }
+  for (let d = 1; d <= DAY_COUNT; d++) if (D.days[d]) delete D.days[d].layout[id];
+  writeDays();
+  writePeople();
+  relayout();
+  refresh();
+  showToast('已刪除「' + p.name + '」', 1600, 'info');
 }
 
 // ---------- Scene layout ----------
@@ -974,10 +1300,11 @@ function relayout(skipId) {
   table.top.scale.set(2 * TX, 1, 2 * TZ);
   const lx = TX - 0.2;
   const lz = TZ - 0.2;
-  [[-lx, -lz], [lx, -lz], [lx, lz], [-lx, lz]].forEach(([x, z], i) => table.legs[i].position.set(x, 0.355, z));
+  [[-lx, -lz], [lx, -lz], [lx, lz], [-lx, lz]].forEach(([x, z], i) => table.legs[i].position.set(x, (TABLE_Y - 0.07) / 2, z));
   const lab = { 前: [0, -TZ + 0.32], 右: [TX - 0.4, 0], 後: [0, TZ - 0.32], 左: [-TX + 0.4, 0] };
-  SIDES.forEach((side, i) => table.labels[i].position.set(lab[side][0], 0.785, lab[side][1]));
+  SIDES.forEach((side, i) => table.labels[i].position.set(lab[side][0], TABLE_Y + 0.005, lab[side][1]));
   rug.scale.set(2 * RX + 0.3, 2 * RZ + 0.3, 1);
+  podium.position.set(0, 0, podiumZ());
   const m = L.mat;
   mat.scale.set(m.x1 - m.x0, m.z1 - m.z0, 1);
   mat.position.set((m.x0 + m.x1) / 2, 0.006, (m.z0 + m.z1) / 2);
@@ -1021,14 +1348,14 @@ function fitCamera() {
   camera.aspect = w / h;
   const m = L.mat;
   const xs = [-L.RX, L.RX, m.x0, m.x1];
-  const zs = [-L.RZ, L.RZ, m.z0, m.z1];
+  const zs = [-L.RZ, L.RZ, m.z0, m.z1, podiumZ() - POD_D / 2];   // + the 講台 behind the 前 row
   const x0 = Math.min(...xs) - 0.3;
   const x1 = Math.max(...xs) + 0.3;
-  const z0 = Math.min(...zs) - 0.2;
+  const z0 = Math.min(...zs) - 0.15;
   const z1 = Math.max(...zs) + 0.2;
   const pts = [];
-  [x0, x1].forEach((x) => [z0, z1].forEach((z) => [0, 2.1].forEach((y) => pts.push(new THREE.Vector3(x, y, z)))));
-  const target = new THREE.Vector3((x0 + x1) / 2, 0.6, (z0 + z1) / 2);
+  [x0, x1].forEach((x) => [z0, z1].forEach((z) => [0, 1.9].forEach((y) => pts.push(new THREE.Vector3(x, y, z)))));
+  const target = new THREE.Vector3((x0 + x1) / 2, 0.5, (z0 + z1) / 2);
   const elev = (h > w ? 62 : 54) * (Math.PI / 180);
   const dir = new THREE.Vector3(0, Math.sin(elev), Math.cos(elev));
   const v = new THREE.Vector3();
@@ -1123,10 +1450,138 @@ function buildChairControls() {
   });
 }
 
+function buildDayButtons() {
+  ui.days.replaceChildren();
+  for (let d = 1; d <= DAY_COUNT; d++) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'btn seating-day';
+    b.dataset.day = String(d);
+    const t = document.createElement('span');
+    t.textContent = '第' + d + '天';
+    const dot = document.createElement('span');
+    dot.className = 'seating-day-dot';
+    dot.setAttribute('aria-hidden', 'true');
+    b.append(t, dot);
+    ui.days.append(b);
+  }
+  ui.days.addEventListener('click', (e) => {
+    const b = e.target.closest('button[data-day]');
+    if (b && !b.disabled) switchDay(Number(b.dataset.day));
+  });
+}
+
+function renderDays() {
+  if (!D) return;
+  const isBusy = busy();
+  ui.days.querySelectorAll('button[data-day]').forEach((b) => {
+    const d = Number(b.dataset.day);
+    const on = d === D.current;
+    const saved = !!D.days[d];
+    b.classList.toggle('is-on', on);
+    b.classList.toggle('has-record', saved);
+    b.setAttribute('aria-pressed', String(on));
+    b.setAttribute('aria-label', '第' + d + '天' + (saved ? '（已存座位）' : '（還沒存）'));
+    b.disabled = isBusy && !on;
+  });
+  const n = D.current;
+  const k = sourceDay(n);
+  ui.dayTitle.textContent = '第' + n + '天的座位';
+  ui.dayStatus.textContent = D.days[n]
+    ? '已存檔。在這一天換位子、加減椅子都會自動存檔。'
+    : k ? '這天還沒有存檔，目前沿用第' + k + '天的安排；一換位子就會存成第' + n + '天。'
+      : '這天還沒有存檔，請幫大家安排位子；一換位子就會自動存檔。';
+  ui.clearDay.textContent = '清除第' + n + '天記錄';
+  ui.clearDay.disabled = !D.days[n] || isBusy;
+}
+
+// ----- 名單 rows: [前2] [ name ] [✕] / 性別 [男][女][未設] -----
+function makeRow(id) {
+  const li = document.createElement('li');
+  li.className = 'sp-row';
+  li.dataset.id = id;
+  const seat = document.createElement('span');
+  seat.className = 'sp-seat';
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.className = 'text-input sp-name';
+  input.maxLength = MAX_NAME_LEN;
+  input.dataset.id = id;
+  input.setAttribute('enterkeyhint', 'done');
+  input.setAttribute('autocomplete', 'off');
+  const del = document.createElement('button');
+  del.type = 'button';
+  del.className = 'btn sp-del';
+  del.dataset.id = id;
+  del.dataset.action = 'delete';
+  del.textContent = '✕';
+  const g = document.createElement('div');
+  g.className = 'sp-gender';
+  g.setAttribute('role', 'group');
+  const gl = document.createElement('span');
+  gl.className = 'sp-gender-label';
+  gl.textContent = '性別';
+  g.append(gl);
+  [['m', '男'], ['f', '女'], ['', '未設']].forEach(([v, t]) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'btn sp-g';
+    b.dataset.id = id;
+    b.dataset.gender = v;
+    b.textContent = t;
+    g.append(b);
+  });
+  li.append(seat, input, del, g);
+  return li;
+}
+
+function updateRow(li, p, label) {
+  const seat = li.querySelector('.sp-seat');
+  const text = label || '等候';
+  if (seat.textContent !== text) seat.textContent = text;
+  seat.classList.toggle('is-waiting', !label);
+  const input = li.querySelector('.sp-name');
+  if (document.activeElement !== input && input.value !== p.name) input.value = p.name;
+  input.setAttribute('aria-label', text + ' 姓名');
+  li.querySelector('.sp-del').setAttribute('aria-label', '刪除 ' + p.name);
+  li.querySelector('.sp-gender').setAttribute('aria-label', p.name + ' 的性別');
+  li.querySelectorAll('.sp-g').forEach((b) => {
+    const on = (b.dataset.gender || null) === (p.gender || null);
+    b.classList.toggle('is-on', on);
+    b.setAttribute('aria-pressed', String(on));
+  });
+  li.dataset.gender = p.gender || '';
+}
+
+// Rows follow the seats (前 → 右 → 後 → 左, then the waiting area). Rows are reused, and
+// nothing is reordered while a row has focus (typing a name never loses the caret).
+function renderList() {
+  const labels = seatLabels();
+  const order = [];
+  SIDES.forEach((s) => M.occ[s].forEach((id) => { if (id && M.people.has(id)) order.push(id); }));
+  M.waiting.forEach((id) => { if (M.people.has(id) && !order.includes(id)) order.push(id); });
+  M.people.forEach((p, id) => { if (!order.includes(id)) order.push(id); });
+  const rows = new Map();
+  Array.from(ui.list.children).forEach((li) => {
+    if (M.people.has(li.dataset.id)) rows.set(li.dataset.id, li); else li.remove();
+  });
+  const focusIn = ui.list.contains(document.activeElement);
+  order.forEach((id, i) => {
+    let li = rows.get(id);
+    if (!li) li = makeRow(id);
+    updateRow(li, M.people.get(id), labels.get(id));
+    if (!li.isConnected) ui.list.insertBefore(li, focusIn ? null : ui.list.children[i] || null);
+    else if (!focusIn && ui.list.children[i] !== li) ui.list.insertBefore(li, ui.list.children[i] || null);
+  });
+  ui.count.textContent = '（' + M.people.size + ' 人）';
+  ui.empty.hidden = M.people.size > 0;
+}
+
 function refresh() {
   const labels = seatLabels();
   figures.forEach((f) => {
     const p = M.people.get(f.id);
+    if (!p) return;
     drawLabel(f, p, labels.get(f.id) || '等候', M.selected === f.id);
     f.ring.visible = M.selected === f.id;
   });
@@ -1153,37 +1608,82 @@ function refresh() {
 
   const sel = M.selected ? M.people.get(M.selected) : null;
   const nWait = M.waiting.length;
-  const freeChairs = SIDES.reduce((a, s) => a + M.occ[s].filter((x) => !x).length, 0);
   let hint;
-  if (!M.people.size) hint = '名單是空的，請先回計時頁用「編輯名單」新增成員。';
+  if (!M.people.size) hint = '名單是空的，請按右上角「☰ 名單」新增成員。';
   else if (sel) {
     hint = '已選「' + sel.name + '」：點位子讓他坐（有人的話，那人去等候區）。' +
       (locate(sel.id).kind === 'chair' ? '再點他一次＝坐回去。' : '再點他一次＝取消。');
   } else if (nWait) {
     hint = '等候區還有 ' + nWait + ' 人：點等候區的人，再點位子。' +
-      (freeChairs < nWait ? '（椅子不夠，請按「＋」加椅子）' : '');
+      (freeChairCount() < nWait ? '（椅子不夠，請按「＋」加椅子）' : '');
   } else hint = '點一個人讓他站起來，再點要坐的位子。';
   if (ui.hint.textContent !== hint) ui.hint.textContent = hint;
 
-  ui.gender.hidden = !sel;
-  if (sel) {
-    ui.gender.setAttribute('aria-label', sel.name + ' 的性別');
-    ui.gender.querySelectorAll('button[data-gender]').forEach((b) => {
-      const on = (b.dataset.gender || null) === (sel.gender || null);
-      b.classList.toggle('is-on', on);
-      b.setAttribute('aria-pressed', String(on));
-    });
-  }
+  renderDays();
+  renderList();
   dirty = true;
 }
 
+// Messages show in the hint strip at the top (never over the 3D name tags).
 let toastTimer = null;
 function showToast(msg, ms, kind) {
   ui.toast.textContent = msg;
   ui.toast.dataset.kind = kind || 'warn';
   ui.toast.hidden = false;
+  // restart the little shake each time
+  ui.toast.classList.remove('is-new');
+  void ui.toast.offsetWidth;
+  ui.toast.classList.add('is-new');
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => { ui.toast.hidden = true; }, ms || 2600);
+}
+
+// ---------- 名單 panel open / close ----------
+let panelOpen = false;
+const dockedMQ = window.matchMedia('(min-width: 760px) and (min-height: 561px)');
+
+function setPanel(open, focus) {
+  panelOpen = !!open;
+  ui.page.dataset.panel = panelOpen ? 'open' : 'closed';
+  ui.panel.hidden = !panelOpen;
+  ui.backdrop.hidden = !panelOpen;
+  ui.panelBtn.setAttribute('aria-expanded', String(panelOpen));
+  ui.panelBtnLabel.textContent = panelOpen ? '✕ 收合' : '☰ 名單';
+  ui.panelBtn.setAttribute('aria-label', panelOpen ? '收合名單' : '開啟名單（新增、改名、刪除、性別）');
+  if (!panelOpen && ui.panel.contains(document.activeElement)) {
+    document.activeElement.blur();
+    if (focus) ui.panelBtn.focus({ preventScroll: true });
+  }
+  if (panelOpen) {
+    renderList();
+    if (focus) ui.addInput.focus({ preventScroll: true });
+  }
+  if (renderer && pageOpen) requestAnimationFrame(() => resize());
+}
+
+// ---------- In-app confirm (not window.confirm): 是 / 否 ----------
+let confirmResolve = null;
+let confirmReturn = null;
+function askConfirm(title, msg, yesText) {
+  if (confirmResolve) closeConfirm(false);
+  ui.confirmTitle.textContent = title;
+  ui.confirmMsg.textContent = msg || '';
+  ui.confirmMsg.hidden = !msg;
+  ui.confirmYes.textContent = yesText || '是';
+  confirmReturn = document.activeElement;
+  ui.confirm.hidden = false;
+  ui.confirmNo.focus();
+  return new Promise((resolve) => { confirmResolve = resolve; });
+}
+function closeConfirm(ok) {
+  if (ui.confirm.hidden) return;
+  ui.confirm.hidden = true;
+  const r = confirmResolve;
+  confirmResolve = null;
+  const back = confirmReturn;
+  confirmReturn = null;
+  if (back && document.contains(back) && back.offsetParent !== null) back.focus({ preventScroll: true });
+  if (r) r(!!ok);
 }
 
 // ---------- Render loop (draws only while something changes) ----------
@@ -1195,6 +1695,7 @@ let lastT = 0;
 function frame(t) {
   if (!pageOpen) { rafId = 0; return; }
   rafId = requestAnimationFrame(frame);
+  if (!renderer) return;
   const dt = Math.min(0.05, lastT ? (t - lastT) / 1000 : 0.016);
   lastT = t;
   let any = false;
@@ -1205,12 +1706,10 @@ function frame(t) {
     renderer.render(scene, camera);
     dirty = any;
   }
-  if (was && !any) {
-    // Everyone has arrived: write the seats back as soon as nobody is waiting
-    if (M.changed && !M.waiting.length) commit();
-    refresh();
+  if (was !== any) {
+    refresh();       // re-enables buttons / updates labels when everyone has arrived
     renderer.render(scene, camera);
-  } else if (!was && any) refresh();
+  }
 }
 
 // ---------- Page open / close (driven by app.js) ----------
@@ -1218,18 +1717,21 @@ function open() {
   pageOpen = true;
   loadModel();
   ui.toast.hidden = true;
-  if (!initGL()) { refresh(); return; }
-  figures.forEach(disposeFigure);
-  figures.clear();
-  M.people.forEach((p) => {
-    const f = makeFigure(p);
-    figures.set(p.id, f);
-  });
-  animating = false;
-  relayout();
+  if (initGL()) {
+    figures.forEach(disposeFigure);
+    figures.clear();
+    M.people.forEach((p) => {
+      const f = makeFigure(p);
+      figures.set(p.id, f);
+    });
+    animating = false;
+    relayout();
+  }
+  if (M.people.size) writePeople(); // the timer shows exactly the selected day
+  setPanel(panelOpen || !M.people.size, false);
   refresh();
   lastT = 0;
-  if (!rafId) rafId = requestAnimationFrame(frame);
+  if (!rafId && renderer) rafId = requestAnimationFrame(frame);
 }
 
 function close() {
@@ -1237,19 +1739,21 @@ function close() {
   if (rafId) cancelAnimationFrame(rafId);
   rafId = 0;
   ui.toast.hidden = true;
+  closeConfirm(false);
+  if (ui.page.contains(document.activeElement)) document.activeElement.blur();
 }
 
 // 回計時: allowed only when everybody has a seat (and nobody is still walking).
 function requestClose() {
-  if (glFailed) return true;
+  if (!ui.confirm.hidden) return false;
   if (busy()) {
     showToast('請等大家走到位子再回計時', 1800, 'info');
     return false;
   }
-  if (M.waiting.length) {
+  if (M.waiting.length && !glFailed) {
     const n = M.waiting.length;
-    const free = SIDES.reduce((a, s) => a + M.occ[s].filter((x) => !x).length, 0);
-    showToast('還有 ' + n + ' 人沒有位子' + (free < n ? '\n椅子不夠，請先加椅子' : ''), 3000, 'warn');
+    const free = freeChairCount();
+    showToast('還有 ' + n + ' 人沒有位子' + (free < n ? '\n椅子不夠，請先按「＋」加椅子' : ''), 3000, 'warn');
     return false;
   }
   if (M.selected) {
@@ -1258,23 +1762,112 @@ function requestClose() {
     M.selected = null;
     if (f) { f.queue.length = 0; f.cur = null; placeAtRest(f); }
   }
-  commit();
+  if (M.people.size || readJSON(STORAGE_KEY)) writePeople();
   return true;
 }
 
+// ---------- Events ----------
 buildChairControls();
+buildDayButtons();
 ui.standAll.addEventListener('click', standAll);
-ui.gender.addEventListener('click', (e) => {
-  const b = e.target.closest('button[data-gender]');
-  if (b) setGender(b.dataset.gender);
+ui.panelBtn.addEventListener('click', () => setPanel(!panelOpen, true));
+ui.panelClose.addEventListener('click', () => setPanel(false, true));
+ui.backdrop.addEventListener('click', () => setPanel(false, false));
+ui.clearDay.addEventListener('click', clearDay);
+ui.confirmYes.addEventListener('click', () => closeConfirm(true));
+ui.confirmNo.addEventListener('click', () => closeConfirm(false));
+ui.confirm.addEventListener('click', (e) => { if (e.target === ui.confirm) closeConfirm(false); });
+// Docked ⇄ overlay (rotation / resize): the 3D view must refit
+dockedMQ.addEventListener('change', () => { if (pageOpen && renderer) requestAnimationFrame(() => resize()); });
+
+// IME (注音/拼音): the Enter that confirms a composition must not add / blur.
+const IME_SETTLE_MS = 100;
+let composing = false;
+let compositionEndedAt = 0;
+const isImeBusy = (e) => composing || (e && (e.isComposing || e.keyCode === 229)) ||
+  Date.now() - compositionEndedAt < IME_SETTLE_MS;
+ui.panel.addEventListener('compositionstart', () => { composing = true; });
+ui.panel.addEventListener('compositionend', () => { composing = false; compositionEndedAt = Date.now(); });
+
+ui.addInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && isImeBusy(e)) e.preventDefault();
 });
+const DUP_ADD_MS = 500;
+let lastAdded = { name: null, at: 0 };
+ui.addForm.addEventListener('submit', (e) => {
+  e.preventDefault();
+  if (isImeBusy()) return;
+  const name = cleanName(ui.addInput.value);
+  const t = Date.now();
+  ui.addInput.value = '';
+  if (name === lastAdded.name && t - lastAdded.at < DUP_ADD_MS) return;
+  lastAdded = { name, at: t };
+  const p = addPerson(name);
+  ui.addInput.focus({ preventScroll: true });
+  const row = ui.list.querySelector('li[data-id="' + p.id + '"]');
+  if (row) row.scrollIntoView({ block: 'nearest' });
+  showToast('已新增「' + p.name + '」，他在等候區，請幫他安排位子', 2400, 'info');
+});
+
+ui.list.addEventListener('click', (e) => {
+  const b = e.target.closest('button');
+  if (!b || !ui.list.contains(b)) return;
+  if (b.dataset.action === 'delete') deletePerson(b.dataset.id);
+  else if (b.dataset.gender !== undefined) setGender(b.dataset.id, b.dataset.gender);
+});
+ui.list.addEventListener('input', (e) => {
+  if (e.target.matches('input.sp-name')) renamePerson(e.target.dataset.id, e.target.value);
+});
+ui.list.addEventListener('change', (e) => {
+  const input = e.target;
+  if (!input.matches('input.sp-name')) return;
+  const p = M.people.get(input.dataset.id);
+  if (p) input.value = p.name; // empty input reverts to the last valid name
+});
+ui.list.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && e.target.matches('input.sp-name') && !isImeBusy(e)) e.target.blur();
+});
+ui.list.addEventListener('focusout', () => {
+  // Reorder rows that were kept still while typing
+  setTimeout(() => { if (!ui.list.contains(document.activeElement)) renderList(); }, 0);
+});
+
+document.addEventListener('keydown', (e) => {
+  if (!pageOpen) return;
+  if (!ui.confirm.hidden) {
+    if (e.key === 'Escape') { e.preventDefault(); closeConfirm(false); }
+    else if (e.key === 'Tab') {
+      e.preventDefault();
+      (document.activeElement === ui.confirmNo ? ui.confirmYes : ui.confirmNo).focus();
+    }
+    return;
+  }
+  if (e.key === 'Escape' && panelOpen && !isImeBusy(e)) {
+    e.preventDefault();
+    setPanel(false, true);
+  }
+});
+document.addEventListener('focusin', (e) => {
+  if (pageOpen && !ui.confirm.hidden && !ui.confirm.contains(e.target)) ui.confirmNo.focus();
+});
+
 window.addEventListener('sharetimer:seating-open', open);
 window.addEventListener('sharetimer:seating-close', close);
-// Read-only helpers for automated tests: model snapshot + screen position of a person / chair.
+
+// First v13 run with existing data: today's seats become 第1天 right away.
+ensureDays();
+
+// Read-only helpers for automated tests: model snapshot + screen positions.
 function screenOf(x, y, z) {
   const v = new THREE.Vector3(x, y, z).project(camera);
   const r = renderer.domElement.getBoundingClientRect();
   return { x: r.left + ((v.x + 1) / 2) * r.width, y: r.top + ((1 - v.y) / 2) * r.height };
+}
+function rectOfPoints(pts) {
+  const s = pts.map((p) => screenOf(p.x, p.y, p.z));
+  const xs = s.map((p) => p.x);
+  const ys = s.map((p) => p.y);
+  return { left: Math.min(...xs), top: Math.min(...ys), right: Math.max(...xs), bottom: Math.max(...ys) };
 }
 const testApi = {
   state: () => ({
@@ -1285,6 +1878,9 @@ const testApi = {
     busy: busy(),
     labels: Object.fromEntries(seatLabels()),
     gl: !!renderer,
+    day: D ? D.current : 0,
+    saved: D ? [1, 2, 3, 4].filter((d) => D.days[d]) : [],
+    panel: panelOpen,
   }),
   personXY: (id) => {   // center of the name label (what people tap)
     const f = figureOf(id);
@@ -1292,7 +1888,38 @@ const testApi = {
     const p = f.label.getWorldPosition(new THREE.Vector3());
     return screenOf(p.x, p.y, p.z);
   },
-  chairXY: (side, idx) => { const g = chairGeom(side, idx); return screenOf(g.pos[0], 0.5, g.pos[1]); },
+  headXY: (id) => {
+    const f = figureOf(id);
+    if (!f) return null;
+    const p = f.head.getWorldPosition(new THREE.Vector3());
+    return screenOf(p.x, p.y, p.z);
+  },
+  labelRect: (id) => {   // screen rectangle of a name tag
+    const f = figureOf(id);
+    if (!f) return null;
+    scene.updateMatrixWorld();
+    const c = f.label.getWorldPosition(new THREE.Vector3());
+    const right = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 0).multiplyScalar(f.label.scale.x / 2);
+    const up = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 1).multiplyScalar(f.label.scale.y / 2);
+    return rectOfPoints([c.clone().add(right).add(up), c.clone().sub(right).sub(up), c.clone().add(right).sub(up), c.clone().sub(right).add(up)]);
+  },
+  podiumRect: () => {
+    scene.updateMatrixWorld();
+    const b = new THREE.Box3().setFromObject(podium);
+    const pts = [];
+    [b.min.x, b.max.x].forEach((x) => [b.min.y, b.max.y].forEach((y) => [b.min.z, b.max.z].forEach((z) => pts.push(new THREE.Vector3(x, y, z)))));
+    return { ...rectOfPoints(pts), z: [b.min.z, b.max.z], aisleZ: -L.RZ, frontChairZ: -(L.TZ + CD) };
+  },
+  chairXY: (side, idx) => { const g = chairGeom(side, idx); return screenOf(g.pos[0], 0.4, g.pos[1]); },
   waitingXY: () => screenOf((L.mat.x0 + L.mat.x1) / 2 + (L.mode === 'bottom' ? L.mat.x1 * 0.8 : 0), 0, L.mode === 'bottom' ? (L.mat.z0 + L.mat.z1) / 2 : L.mat.z1 - 0.3),
+  hitAt: (x, y) => {    // what a tap at (x, y) would hit
+    const rect = renderer.domElement.getBoundingClientRect();
+    const ndc = new THREE.Vector2(((x - rect.left) / rect.width) * 2 - 1, -((y - rect.top) / rect.height) * 2 + 1);
+    scene.updateMatrixWorld();
+    raycaster.setFromCamera(ndc, camera);
+    const onLabel = raycaster.intersectObjects(labelTargets, false);
+    const hits = onLabel.length ? onLabel : raycaster.intersectObjects(hitTargets, false);
+    return hits.length ? hits[0].object.userData : null;
+  },
 };
 window.ShareTimerSeating = { requestClose, _test: testApi };

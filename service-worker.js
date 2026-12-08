@@ -1,9 +1,10 @@
 /* 小組分享計時 — service worker
    Precache every app asset; serve from cache first and refresh in the background
-   (stale-while-revalidate). Bump CACHE_VERSION whenever assets change. */
+   (stale-while-revalidate). Bump CACHE_VERSION whenever assets change.
+   v13: no new files (name editing + 4-day seats live in the existing app.js / seating.js). */
 'use strict';
 
-const CACHE_VERSION = 'v12';
+const CACHE_VERSION = 'v13';
 const CACHE_PREFIX = 'share-timer-';
 const CACHE_NAME = CACHE_PREFIX + CACHE_VERSION;
 

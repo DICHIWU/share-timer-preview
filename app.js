@@ -4,6 +4,7 @@
 (function () {
   // ---------- Constants ----------
   const STORAGE_KEY = 'shareTimer.v1';
+  const DAYS_KEY = 'shareTimer.days.v1';  // v13: selected day (seats are written by seating.js)
   const DEFAULT_DURATION = 60;           // seconds (fallback when nothing valid is saved)
   const MIN_DURATION = 5;
   const MAX_DURATION = 59 * 60 + 55;     // 59:55 (stepper moves in 5 s steps)
@@ -64,6 +65,15 @@
       return null;
     }
   })();
+
+  // v13: which of the 4 days' seats is selected (written by seating.js; default 第1天)
+  function currentDay() {
+    try {
+      const d = storage && JSON.parse(storage.getItem(DAYS_KEY) || 'null');
+      const n = d && Number(d.current);
+      return Number.isInteger(n) && n >= 1 && n <= 4 ? n : 1;
+    } catch (e) { return 1; }
+  }
 
   // ---------- Sides (data model helpers) ----------
   function sideCounts(list) {
@@ -178,8 +188,6 @@
     people: loaded.people,
     duration: loaded.duration,
     showSeats: loaded.showSeats,   // 座位圖 preference (the chart may still auto-hide on small screens)
-    editing: false,
-    selectedId: null,              // edit mode: row ⇄ seat highlighted in yellow
   };
 
   // The current speaker's timer. Not persisted: a reload stops any countdown.
@@ -503,26 +511,9 @@
     endBtn: $('endBtn'),
     resetBtn: $('resetBtn'),
     progress: $('progress'),
-    editBtn: $('editBtn'),
     listHint: $('listHint'),
     people: $('people'),
     emptyMsg: $('emptyMsg'),
-    addForm: $('addForm'),
-    addInput: $('addInput'),
-    clearMembersBtn: $('clearMembersBtn'),
-    listHead: $('listHead'),
-    listActions: $('listActions'),
-    editHead: $('editHead'),
-    doneBtn: $('doneBtn'),
-    editFoot: $('editFoot'),
-    clearDialog: $('clearDialog'),
-    clearYes: $('clearYes'),
-    clearNo: $('clearNo'),
-    picker: $('sidePicker'),
-    pickerBackdrop: $('sidePickerBackdrop'),
-    pickerTitle: $('sidePickerTitle'),
-    pickerSides: $('sidePickerSides'),
-    pickerCancel: $('sidePickerCancel'),
     settingsCard: $('settingsCard'),
     durationGroup: $('durationGroup'),
     durationPreview: $('durationPreview'),
@@ -543,7 +534,7 @@
     seatingBack: $('seatingBack'),
   };
 
-  // ---------- 名單／座位／設定 panel (collapsed by default; not persisted) ----------
+  // ---------- 名單／設定 panel (collapsed by default; not persisted) ----------
   let panelOpen = false;
 
   function setPanelOpen(open) {
@@ -555,14 +546,9 @@
     if (!open && document.activeElement && el.side.contains(document.activeElement)) {
       document.activeElement.blur();
     }
-    if (!open && state.editing) {
-      // Collapsing ends 編輯名單, so seat taps go back to "tap to start".
-      setEditing(false);
-      return;
-    }
     renderPanel();
     renderClock();
-    updateSeats(); // the chart hides while the panel is open (except in 編輯名單)
+    updateSeats(); // the chart hides while the panel is open
   }
 
   function renderPanel() {
@@ -571,8 +557,8 @@
     el.panelToggle.setAttribute('aria-expanded', String(panelOpen));
     el.panelToggleLabel.innerHTML = panelOpen
       ? '<span aria-hidden="true">✕</span> 收合'
-      : '<span aria-hidden="true">☰</span> 名單／座位／設定';
-    el.panelToggle.setAttribute('aria-label', panelOpen ? '收合名單、座位與設定' : '開啟名單、座位與設定');
+      : '<span aria-hidden="true">☰</span> 名單／設定';
+    el.panelToggle.setAttribute('aria-label', panelOpen ? '收合名單與設定' : '開啟名單與設定');
   }
 
   function announce(msg) {
@@ -589,7 +575,7 @@
   // pct = size of the colored wedge (0–100), drawn clockwise from 12 o'clock.
   function computeClock() {
     if (!isActive()) {
-      return { mode: 'idle', text: fmt(state.duration), status: state.editing ? '編輯中' : '準備', pct: 100 };
+      return { mode: 'idle', text: fmt(state.duration), status: '準備', pct: 100 };
     }
     const total = state.duration * 1000;
     const remaining = total - elapsedMs();
@@ -769,355 +755,56 @@
     render();
   }
 
-  // ---------- Name editing ----------
-  function addPerson(name) {
-    const n = cleanName(name) || '成員 ' + (state.people.length + 1);
-    // New members sit on the side with the fewest people (ties → 前), at the end of that side.
-    const p = { id: uid(), name: n, done: false, side: fewestSide(state.people) };
-    state.people = sortBySide(state.people.concat(p));
-    if (state.editing) state.selectedId = p.id;
-    saveState();
-    render();
-    return p;
-  }
-
-  function removePerson(id) {
-    const p = findPerson(id);
-    if (!p) return;
-    if (p.id === timer.personId) {
-      if (!window.confirm(p.name + ' 正在分享，確定要刪除嗎？')) return;
-      clearTimer();
-    }
-    state.people = state.people.filter((x) => x.id !== id);
-    if (state.selectedId === id) state.selectedId = null;
-    saveState();
-    render();
-  }
-
-  // ▲▼: swap with the neighbour on the SAME side only (the list is kept in side order).
-  function movePerson(id, delta) {
-    const arr = state.people;
-    const i = arr.findIndex((p) => p.id === id);
-    const j = i + delta;
-    if (i < 0 || j < 0 || j >= arr.length || arr[j].side !== arr[i].side) return;
-    [arr[i], arr[j]] = [arr[j], arr[i]];
-    state.selectedId = id;
-    saveState();
-    render();
-    // Keep focus on the same control after re-render (or its twin if it just got disabled)
-    if (!focusRowControl(id, delta < 0 ? 'up' : 'down')) focusRowControl(id, delta < 0 ? 'down' : 'up');
-  }
-
-  // 前/右/後/左 (picked in the side picker): move to the END of the target side;
-  // both sides re-number at once.
-  function setSide(id, side) {
-    const p = findPerson(id);
-    if (!p || !isSide(side)) return;
-    state.selectedId = id;
-    if (p.side !== side) {
-      p.side = side;
-      state.people = sortBySide(state.people.filter((x) => x !== p).concat(p));
-      saveState();
-    }
-    render();
-    focusRowControl(id, 'seat');
-    scrollRowIntoView(id);
-  }
-
-  function focusRowControl(id, action) {
-    const sel = '[data-id="' + id + '"][data-action="' + action + '"]';
-    const b = el.people.querySelector(sel);
-    if (!b || b.disabled) return false;
-    b.focus({ preventScroll: true });
-    return true;
-  }
-
-  function rowFor(id) {
-    return id ? el.people.querySelector('li.edit-row[data-id="' + id + '"]') : null;
-  }
-
-  function scrollRowIntoView(id) {
-    const row = rowFor(id);
-    if (row) row.scrollIntoView({ block: 'nearest' });
-  }
-
-  // Edit mode: one person is "selected" — the row and the seat glow yellow.
-  // Class toggles only (no re-render), so a focused name input keeps focus / IME state.
-  function setSelected(id) {
-    state.selectedId = id;
-    el.people.querySelectorAll('li.edit-row').forEach((r) => {
-      r.classList.toggle('is-selected', r.dataset.id === id);
-    });
-    seatEls.forEach((b) => b.classList.toggle('is-selected', state.editing && !!id && b.dataset.id === id));
-  }
-
-  function setEditing(on) {
-    on = !!on;
-    if (on === state.editing) return;
-    state.editing = on;
-    state.selectedId = null;
-    closeSidePicker(false);
-    if (!on) closeClearDialog(false);
-    if (document.activeElement && el.side.contains(document.activeElement)) document.activeElement.blur();
-    render();
-  }
-
-  // ---------- Side picker (編輯名單: tap 「前1 ▾」 → 前／右／後／左 ＋ 取消) ----------
-  // One picker for the whole list. Wide screens: a popover anchored under the row's
-  // seat button (flipped above it when there's no room below), clamped inside the
-  // viewport. Phones / no room either way: a full-width bottom sheet.
-  const PICKER_SHEET_MAX_W = 520;  // viewport narrower than this → bottom sheet
-  const PICKER_MARGIN = 8;
-  const picker = { id: null, anchor: null };
-
-  function pickerOpen() { return !el.picker.hidden; }
-
-  function openSidePicker(id, anchor) {
-    const p = findPerson(id);
-    if (!p || !anchor) return;
-    if (pickerOpen()) closeSidePicker(false);
-    picker.id = id;
-    picker.anchor = anchor;
-    const label = seatLabels(state.people).get(id);
-    el.pickerTitle.textContent = label + ' ' + p.name + '　坐哪一邊？';
-    el.pickerSides.querySelectorAll('button[data-side]').forEach((b) => {
-      const on = b.dataset.side === p.side;
-      b.classList.toggle('is-on', on);
-      b.setAttribute('aria-pressed', String(on));
-      b.setAttribute('aria-label', '坐' + b.dataset.side + (on ? '（目前）' : ''));
-    });
-    anchor.setAttribute('aria-expanded', 'true');
-    el.pickerBackdrop.hidden = false;
-    el.picker.hidden = false;
-    positionSidePicker();
-    const current = el.pickerSides.querySelector('button.is-on') || el.pickerSides.querySelector('button');
-    current.focus({ preventScroll: true });
-  }
-
-  // restoreFocus: put focus back on the row's seat button (keyboard / 取消 / Esc).
-  function closeSidePicker(restoreFocus) {
-    if (!pickerOpen()) return;
-    el.picker.hidden = true;
-    el.pickerBackdrop.hidden = true;
-    el.picker.removeAttribute('data-place');
-    el.pickerBackdrop.removeAttribute('data-place');
-    const id = picker.id;
-    if (picker.anchor) picker.anchor.setAttribute('aria-expanded', 'false');
-    picker.id = null;
-    picker.anchor = null;
-    if (restoreFocus && id) focusRowControl(id, 'seat');
-  }
-
-  function positionSidePicker() {
-    if (!pickerOpen() || !picker.anchor) return;
-    const box = el.picker;
-    const vw = document.documentElement.clientWidth || window.innerWidth;
-    const vh = window.innerHeight;
-    const a = picker.anchor.getBoundingClientRect();
-    let place = vw < PICKER_SHEET_MAX_W ? 'sheet' : 'below';
-    box.style.left = box.style.top = '';
-    box.dataset.place = place === 'sheet' ? 'sheet' : 'pop';
-    if (place !== 'sheet') {
-      const w = box.offsetWidth;
-      const h = box.offsetHeight;
-      let top = a.bottom + PICKER_MARGIN;
-      if (top + h > vh - PICKER_MARGIN) {
-        top = a.top - PICKER_MARGIN - h;                 // flip above the row
-        place = top >= PICKER_MARGIN ? 'above' : 'sheet';
-      }
-      if (place !== 'sheet') {
-        const left = Math.max(PICKER_MARGIN, Math.min(a.left, vw - w - PICKER_MARGIN));
-        box.style.left = Math.round(left) + 'px';
-        box.style.top = Math.round(top) + 'px';
-      }
-    }
-    if (place === 'sheet') {
-      box.dataset.place = 'sheet';
-      box.style.left = box.style.top = '';
-    }
-    el.pickerBackdrop.dataset.place = box.dataset.place;
-  }
-
-  function pickSide(side) {
-    const id = picker.id;
-    if (!id) return;
-    const p = findPerson(id);
-    closeSidePicker(false);
-    if (p && p.side !== side) setSide(id, side);   // re-renders, focuses 「右3 ▾」
-    else focusRowControl(id, 'seat');              // current side: just close
-  }
-
-  // After a re-render the anchor button is new: re-attach (or close if the row is gone).
-  function syncSidePicker() {
-    if (!pickerOpen()) return;
-    const b = state.editing && picker.id
-      ? el.people.querySelector('[data-id="' + picker.id + '"][data-action="seat"]') : null;
-    if (!b) { closeSidePicker(false); return; }
-    picker.anchor = b;
-    b.setAttribute('aria-expanded', 'true');
-    positionSidePicker();
-  }
-
-  // ---------- 成員全部重設 confirm dialog ----------
-  // Clears ALL names (and therefore all seats). Distinct from resetAll(), which only
-  // clears 已分享 status and never touches the names list.
-  let dialogReturnFocus = null;
-
-  function openClearDialog() {
-    if (!state.people.length || !el.clearDialog.hidden) return;
-    closeSidePicker(false);
-    dialogReturnFocus = document.activeElement;
-    el.clearDialog.hidden = false;
-    el.app.setAttribute('aria-hidden', 'true');
-    if ('inert' in el.app) el.app.inert = true;
-    el.clearNo.focus(); // safe default
-  }
-
-  function closeClearDialog(confirmed) {
-    if (el.clearDialog.hidden) return;
-    el.clearDialog.hidden = true;
-    el.app.removeAttribute('aria-hidden');
-    if ('inert' in el.app) el.app.inert = false;
-    if (confirmed) {
-      clearTimer();
-      state.people = [];
-      state.selectedId = null;
-      saveState();
-      render();
-      announce('已清除全部成員');
-    }
-    const back = dialogReturnFocus;
-    dialogReturnFocus = null;
-    if (back && document.contains(back) && !back.disabled && back.offsetParent !== null) back.focus();
-    else if (state.editing) el.doneBtn.focus();
-  }
-
   // ---------- Rendering ----------
   function renderList() {
     const frag = document.createDocumentFragment();
-    el.people.classList.toggle('is-editing', state.editing);
     const labels = seatLabels(state.people);
+    state.people.forEach((p) => {
+      const li = document.createElement('li');
+      const isCurrent = p.id === timer.personId;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'person' + (isCurrent ? ' is-current' : '') + (p.done ? ' is-done' : '');
+      btn.dataset.id = p.id;
 
-    if (state.editing) {
-      // Grouped by side: 「前（4 人）」 header, then that side's rows in seat order
-      const counts = sideCounts(state.people);
-      SIDES.forEach((side) => {
-        const head = document.createElement('li');
-        head.className = 'side-head';
-        head.textContent = side + '（' + counts[side] + ' 人）';
-        frag.append(head);
-        const members = state.people.filter((p) => p.side === side);
-        members.forEach((p, k) => {
-          frag.append(editRow(p, labels.get(p.id), k === 0, k === members.length - 1));
-        });
-      });
-    } else {
-      state.people.forEach((p) => {
-        const li = document.createElement('li');
-        const isCurrent = p.id === timer.personId;
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'person' + (isCurrent ? ' is-current' : '') + (p.done ? ' is-done' : '');
-        btn.dataset.id = p.id;
+      const num = document.createElement('span');
+      num.className = 'person-num';
+      num.setAttribute('aria-hidden', 'true');
+      num.textContent = labels.get(p.id);
 
-        const num = document.createElement('span');
-        num.className = 'person-num';
-        num.setAttribute('aria-hidden', 'true');
-        num.textContent = labels.get(p.id);
+      let tag;
+      let label;
+      if (isCurrent) {
+        tag = timer.running ? '▶︎ 分享中' : '❚❚ 已暫停';
+        label = p.name + '，' + (timer.running ? '分享中' : '已暫停');
+        btn.setAttribute('aria-current', 'true');
+      } else if (p.done) {
+        tag = '✓ 已分享';
+        label = p.name + '，已分享，點一下恢復為未分享';
+      } else {
+        tag = '點一下開始';
+        label = p.name + '，未分享，點一下開始計時';
+      }
+      btn.setAttribute('aria-label', labels.get(p.id) + '，' + label);
 
-        let tag;
-        let label;
-        if (isCurrent) {
-          tag = timer.running ? '▶︎ 分享中' : '❚❚ 已暫停';
-          label = p.name + '，' + (timer.running ? '分享中' : '已暫停');
-          btn.setAttribute('aria-current', 'true');
-        } else if (p.done) {
-          tag = '✓ 已分享';
-          label = p.name + '，已分享，點一下恢復為未分享';
-        } else {
-          tag = '點一下開始';
-          label = p.name + '，未分享，點一下開始計時';
-        }
-        btn.setAttribute('aria-label', labels.get(p.id) + '，' + label);
+      const body = document.createElement('span');
+      body.className = 'person-body';
+      const name = document.createElement('span');
+      name.className = 'person-name';
+      name.textContent = p.name;
+      const tagEl = document.createElement('span');
+      tagEl.className = 'person-tag';
+      tagEl.textContent = tag;
+      body.append(name, tagEl);
 
-        const body = document.createElement('span');
-        body.className = 'person-body';
-        const name = document.createElement('span');
-        name.className = 'person-name';
-        name.textContent = p.name;
-        const tagEl = document.createElement('span');
-        tagEl.className = 'person-tag';
-        tagEl.textContent = tag;
-        body.append(name, tagEl);
-
-        btn.append(num, body);
-        li.append(btn);
-        frag.append(li);
-      });
-    }
+      btn.append(num, body);
+      li.append(btn);
+      frag.append(li);
+    });
 
     el.people.replaceChildren(frag);
-    el.emptyMsg.hidden = state.people.length > 0 || state.editing;
-    syncSidePicker();
+    el.emptyMsg.hidden = state.people.length > 0;
   }
-
-  // Edit row: [前1 ▾] [   name   ] [▲][▼][✕]
-  // The seat button opens the side picker (前／右／後／左); ▲▼ reorder within the side.
-  function editRow(p, label, first, last) {
-    const li = document.createElement('li');
-    li.className = 'edit-row' + (p.id === state.selectedId ? ' is-selected' : '');
-    li.dataset.id = p.id;
-
-    const badge = document.createElement('button');
-    badge.type = 'button';
-    badge.className = 'btn seat-pick';
-    badge.dataset.id = p.id;
-    badge.dataset.action = 'seat';
-    badge.setAttribute('aria-label', label + '，變更座位方向');
-    badge.setAttribute('aria-haspopup', 'dialog');
-    badge.setAttribute('aria-expanded', 'false');
-    badge.setAttribute('aria-controls', 'sidePicker');
-    const badgeText = document.createElement('span');
-    badgeText.className = 'seat-pick-label';
-    badgeText.textContent = label;
-    const caret = document.createElement('span');
-    caret.className = 'seat-pick-caret';
-    caret.setAttribute('aria-hidden', 'true');
-    caret.textContent = '▾';
-    badge.append(badgeText, caret);
-
-    const input = document.createElement('input');
-    input.type = 'text';
-    input.className = 'text-input';
-    input.value = p.name;
-    input.maxLength = MAX_NAME_LEN;
-    input.dataset.id = p.id;
-    input.setAttribute('aria-label', '座位 ' + label + ' 姓名');
-    input.setAttribute('enterkeyhint', 'done');
-    input.setAttribute('autocomplete', 'off');
-
-    const up = iconButton('▲', '上移 ' + p.name, p.id, 'up', first);
-    const down = iconButton('▼', '下移 ' + p.name, p.id, 'down', last);
-    const del = iconButton('✕', '刪除 ' + p.name, p.id, 'delete', false);
-    del.classList.add('btn-danger');
-
-    li.append(badge, input, up, down, del);
-    return li;
-  }
-
-  function iconButton(text, label, id, action, disabled) {
-    const b = document.createElement('button');
-    b.type = 'button';
-    b.className = 'btn btn-secondary btn-icon-only btn-' + action;
-    b.textContent = text;
-    b.dataset.id = id;
-    b.dataset.action = action;
-    b.disabled = disabled;
-    b.setAttribute('aria-label', label);
-    return b;
-  }
-
-  const EDIT_HINT = '點座號選前右後左，再用 ▲▼ 排順序';
 
   function renderControls() {
     const active = isActive();
@@ -1125,7 +812,7 @@
 
     const allDone = state.people.length > 0 && state.people.every((x) => x.done);
     el.speakerName.textContent = p ? p.name
-      : !state.people.length ? '請先新增名單'
+      : !state.people.length ? '請到「排位子」新增成員'
       : allDone ? '全部分享完畢'
       : '點選名字開始';
 
@@ -1141,22 +828,14 @@
     el.progress.textContent = '已分享 ' + doneCount + '/' + state.people.length;
     el.toggleProgress.textContent = el.progress.textContent;
 
-    // Edit mode swaps the list header: 「編輯名單（排座位）」 + ✓ 完成; 成員全部重設 below the list
-    el.app.dataset.editing = String(state.editing);
-    el.listHead.hidden = state.editing;
-    el.listActions.hidden = state.editing;
-    el.editHead.hidden = !state.editing;
-    el.editFoot.hidden = !state.editing;
-    el.addForm.hidden = !state.editing;
-    el.clearMembersBtn.disabled = !state.people.length;
-
     // 座位圖 hint folded into the list hint (keeps the open panel compact)
     const seatHint = !state.showSeats ? ''
       : !seatsFitScreen() ? '（螢幕較小，座位圖自動隱藏）'
       : '收合面板後也可點座位開始。';
-    el.listHint.textContent = state.editing
-      ? EDIT_HINT
-      : '點名字開始計時；點灰色名字可恢復為未分享。' + seatHint;
+    // v13: names / seats are edited on the 排位子 page; seats shown here = the selected day
+    const day = currentDay();
+    el.listHint.textContent = '點名字開始計時；點灰色名字可恢復為未分享。' + seatHint +
+      '座位：第' + day + '天（改名單、換位子請到「排位子」）。';
 
     el.seatsToggle.setAttribute('aria-checked', String(state.showSeats));
     el.seatsToggle.setAttribute('aria-label', '座位圖' +
@@ -1170,10 +849,9 @@
     el.durationSec.textContent = String(s).padStart(2, '0');
     el.durationPreview.textContent = m + ' 分 ' + s + ' 秒';
 
-    // Settings are collapsed while someone is speaking (running, paused or overtime),
-    // and while editing the list (the edit panel has no time settings).
+    // Settings are collapsed while someone is speaking (running, paused or overtime).
     const locked = isActive();
-    el.settingsCard.hidden = locked || state.editing;
+    el.settingsCard.hidden = locked;
     el.durationGroup.querySelectorAll('button[data-step]').forEach((b) => {
       const step = Number(b.dataset.step);
       b.disabled = locked ||
@@ -1202,8 +880,7 @@
   // shrink when a side has more people:
   //   前 top (前1 at the left) · 右 right (右1 at the top) ·
   //   後 bottom (後1 at the left) · 左 left (左1 at the top).
-  // Normal mode: seats at the screen edges, the dial as large as fits in the middle.
-  // 編輯名單 mode: the same chart, drawn in the area left of (or above) the edit panel.
+  // Seats at the screen edges, the dial as large as fits in the middle.
   const seatEls = [];
 
   function makeSeat() {
@@ -1225,18 +902,9 @@
   // Phones (portrait or landscape) are too cramped: the chart auto-hides there.
   const SEAT_MIN_VIEWPORT = 560;
   const SEAT_MIN_DIAL = 300;
-  const EDIT_MIN_DIAL = 150;
   function seatsFitScreen() {
     return Math.min(window.innerWidth, window.innerHeight) >= SEAT_MIN_VIEWPORT;
   }
-  // Must match the CSS landscape breakpoint (clock left / panel right)
-  const landscapeMQ = window.matchMedia('(orientation: landscape) and (min-width: 560px)');
-  // 編輯名單 chart: tablets / laptops only (landscape ≥ 900 wide, portrait ≥ 700 wide)
-  function editChartFits() {
-    if (!seatsFitScreen()) return false;
-    return landscapeMQ.matches ? window.innerWidth >= 900 : window.innerWidth >= 700;
-  }
-
   // Rough text width in em: CJK ≈ 1em, Latin / digits ≈ 0.6em.
   function nameUnits(name) {
     let u = 0;
@@ -1262,8 +930,7 @@
       b.dataset.id = p.id;
       b.className = 'seat seat-' + SIDE_CLASS[p.side];
       b.classList.toggle('is-current', isCurrent);
-      b.classList.toggle('is-done', p.done && !isCurrent && !state.editing);
-      b.classList.toggle('is-selected', state.editing && p.id === state.selectedId);
+      b.classList.toggle('is-done', p.done && !isCurrent);
       if (isCurrent) b.setAttribute('aria-current', 'true'); else b.removeAttribute('aria-current');
       const nameEl = b.firstChild;
       if (nameEl.dataset.name !== p.name) setSeatName(nameEl, p.name);
@@ -1276,8 +943,7 @@
         numEl.replaceChildren(label[0], n);
       }
       b.setAttribute('aria-label', label + '，' + p.name + '，' +
-        (state.editing ? '點一下選取這一列'
-          : isCurrent ? (timer.running ? '分享中' : '已暫停')
+        (isCurrent ? (timer.running ? '分享中' : '已暫停')
           : p.done ? '已分享，點一下恢復為未分享' : '點一下開始計時'));
     });
   }
@@ -1440,37 +1106,7 @@
     return computeSeatLayout({ x: 0, y: 0, w: W, h: H }, { s, bar, minDial: SEAT_MIN_DIAL });
   }
 
-  // 編輯名單 mode: landscape → the area left of the edit panel (under the logo);
-  // portrait tablets → a band under the top bar, the panel is pushed below it.
-  function layoutEdit(stage) {
-    const W = stage.width;
-    const H = stage.height;
-    const logo = topLeftRect();
-    const tog = el.panelToggle.getBoundingClientRect();
-    const padL = Math.max(8, logo.left - stage.left);
-    let R;
-    if (landscapeMQ.matches) {
-      const side = el.side.getBoundingClientRect();
-      const y = logo.bottom - stage.top + 6;
-      R = { x: padL, y, w: side.left - stage.left - padL - 12, h: H - y - 10 };
-      el.app.style.removeProperty('--edit-chart-h');
-    } else {
-      const y = Math.max(logo.bottom, tog.bottom) - stage.top + 6;
-      const h = Math.round(Math.min(H * 0.45, W * 0.66));
-      R = { x: padL, y, w: W - 2 * padL, h };
-      el.app.style.setProperty('--edit-chart-h', h + 'px');
-    }
-    if (R.w < 360 || R.h < 360) return null;
-    const short = Math.min(R.w, R.h);
-    const s = Math.min(1.4, Math.max(0.6, short / 560));
-    // ≈290px dial at 1180×820 (left area ≈ 560 wide), centered with the seats around it
-    return computeSeatLayout(R, {
-      s, edit: true, bar: null, dialCap: Math.round(short * 0.52), minDial: EDIT_MIN_DIAL,
-    });
-  }
-
   function seatMode() {
-    if (state.editing && panelOpen) return editChartFits() ? 'edit' : null;
     return !panelOpen && state.showSeats ? 'normal' : null;
   }
 
@@ -1482,9 +1118,8 @@
       // Show first: the stage (and, in edit mode, the panel position) must be measurable
       el.seats.hidden = false;
       el.app.dataset.seats = 'on';
-      el.app.dataset.editchart = mode === 'edit' ? 'on' : 'off';
       const stage = el.seats.getBoundingClientRect();
-      L = mode === 'edit' ? layoutEdit(stage) : layoutNormal(stage);
+      L = layoutNormal(stage);
       if (L) {
         el.app.style.setProperty('--dial-seats', L.dial + 'px');
         el.app.style.setProperty('--dial-x', (stage.left + L.dialX) + 'px');
@@ -1508,8 +1143,6 @@
       }
     }
     el.app.dataset.seats = L ? 'on' : 'off';
-    el.app.dataset.editchart = L && mode === 'edit' ? 'on' : 'off';
-    if (!L) el.app.style.removeProperty('--edit-chart-h');
     el.seats.hidden = !L;
   }
 
@@ -1528,118 +1161,15 @@
   el.people.addEventListener('click', (e) => {
     const target = e.target.closest('button');
     if (!target || !el.people.contains(target)) return;
-    const id = target.dataset.id;
-    if (state.editing) {
-      const action = target.dataset.action;
-      if (action === 'delete') removePerson(id);
-      else if (action === 'up') movePerson(id, -1);
-      else if (action === 'down') movePerson(id, 1);
-      else if (action === 'seat') {
-        if (picker.id === id && pickerOpen()) closeSidePicker(true);
-        else openSidePicker(id, target);
-      }
-    } else {
-      onPersonTap(id);
-    }
-  });
-
-  // Rename in place without re-rendering (keeps keyboard focus)
-  el.people.addEventListener('input', (e) => {
-    const input = e.target;
-    if (!input.matches('input.text-input')) return;
-    const p = findPerson(input.dataset.id);
-    if (!p) return;
-    const n = cleanName(input.value);
-    if (n && n !== p.name) {
-      p.name = n;
-      saveState();
-      if (p.id === timer.personId) el.speakerName.textContent = n;
-      updateSeats(); // the chart follows the name as it is typed
-    }
-  });
-
-  // Edit mode: touching / focusing a row selects it (its seat glows in the chart)
-  el.people.addEventListener('focusin', (e) => {
-    if (!state.editing) return;
-    const row = e.target.closest('li.edit-row');
-    if (row && row.dataset.id !== state.selectedId) setSelected(row.dataset.id);
-  });
-  el.people.addEventListener('pointerdown', (e) => {
-    if (!state.editing) return;
-    const row = e.target.closest('li.edit-row');
-    if (row && row.dataset.id !== state.selectedId) setSelected(row.dataset.id);
-  });
-  el.people.addEventListener('change', (e) => {
-    const input = e.target;
-    if (!input.matches('input.text-input')) return;
-    const p = findPerson(input.dataset.id);
-    if (p) input.value = p.name; // empty input reverts to the last valid name
-  });
-  // IME (注音/拼音) composition tracking: the Enter that confirms a composition
-  // must not blur/submit, and Safari may fire keydown/submit right after compositionend.
-  const IME_SETTLE_MS = 100;
-  let composing = false;
-  let compositionEndedAt = 0;
-  const onCompStart = () => { composing = true; };
-  const onCompEnd = () => { composing = false; compositionEndedAt = Date.now(); };
-  const isImeBusy = (e) =>
-    composing || (e && (e.isComposing || e.keyCode === 229)) ||
-    Date.now() - compositionEndedAt < IME_SETTLE_MS;
-  [el.addInput, el.people].forEach((node) => {
-    node.addEventListener('compositionstart', onCompStart);
-    node.addEventListener('compositionend', onCompEnd);
-  });
-
-  el.people.addEventListener('keydown', (e) => {
-    if (e.key !== 'Enter' || !e.target.matches('input.text-input')) return;
-    if (isImeBusy(e)) return;
-    e.target.blur();
-  });
-
-  el.addInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && isImeBusy(e)) e.preventDefault(); // don't submit while composing
-  });
-
-  const DUP_ADD_MS = 500;
-  let lastAdded = { name: null, at: 0 };
-  el.addForm.addEventListener('submit', (e) => {
-    e.preventDefault();
-    if (isImeBusy()) return;
-    const name = cleanName(el.addInput.value);
-    const t = Date.now();
-    if (name === lastAdded.name && t - lastAdded.at < DUP_ADD_MS) {
-      el.addInput.value = '';
-      return;
-    }
-    lastAdded = { name, at: t };
-    const p = addPerson(name);
-    el.addInput.value = '';
-    el.addInput.focus();
-    scrollRowIntoView(p.id); // new member: end of the side with the fewest people (selected)
-  });
-
-  el.editBtn.addEventListener('click', () => {
-    setEditing(true);
-    el.doneBtn.focus({ preventScroll: true });
-  });
-  el.doneBtn.addEventListener('click', () => {
-    setEditing(false);
-    el.editBtn.focus({ preventScroll: true });
+    onPersonTap(target.dataset.id);
   });
 
   el.panelToggle.addEventListener('click', () => setPanelOpen(!panelOpen));
 
   // Tapping a seat = tapping that name in the list (works with the panel collapsed).
-  // In 編輯名單 it only selects that person's row (never starts the timer).
   el.seats.addEventListener('click', (e) => {
     const b = e.target.closest('button.seat');
     if (!b || b.disabled || !b.dataset.id) return;
-    if (state.editing) {
-      setSelected(b.dataset.id);
-      const row = rowFor(b.dataset.id);
-      if (row) row.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-      return;
-    }
     onPersonTap(b.dataset.id);
     if (e.detail > 0) b.blur(); // pointer tap: keep Space = pause/resume working
   });
@@ -1660,33 +1190,6 @@
   el.pauseBtn.addEventListener('click', () => { timer.running ? pause() : resume(); });
   el.endBtn.addEventListener('click', endCurrent);
   el.resetBtn.addEventListener('click', resetAll);
-  el.clearMembersBtn.addEventListener('click', openClearDialog);
-  el.clearYes.addEventListener('click', () => closeClearDialog(true));
-  el.clearNo.addEventListener('click', () => closeClearDialog(false));
-  // Focus can't wander behind the dialog (fallback where `inert` is unsupported)
-  document.addEventListener('focusin', (e) => {
-    if (!el.clearDialog.hidden && !el.clearDialog.contains(e.target)) el.clearNo.focus();
-  });
-  // Tap on the dimmed backdrop = 否
-  el.clearDialog.addEventListener('click', (e) => { if (e.target === el.clearDialog) closeClearDialog(false); });
-  // Side picker: big 前／右／後／左, 取消, tap outside (the backdrop) = cancel.
-  el.pickerSides.addEventListener('click', (e) => {
-    const b = e.target.closest('button[data-side]');
-    if (b) pickSide(b.dataset.side);
-  });
-  el.pickerCancel.addEventListener('click', () => closeSidePicker(true));
-  el.pickerBackdrop.addEventListener('click', (e) => {
-    const prevId = picker.id;
-    closeSidePicker(false);
-    // Tapped another row's 「右2 ▾」 through the backdrop → open that one right away
-    const under = document.elementFromPoint(e.clientX, e.clientY);
-    const b = under && under.closest('button.seat-pick');
-    if (b && state.editing && b.dataset.id !== prevId) openSidePicker(b.dataset.id, b);
-  });
-  // Keep the popover attached to its row while the panel / page scrolls or resizes
-  document.addEventListener('scroll', () => { if (pickerOpen()) positionSidePicker(); }, true);
-  window.addEventListener('resize', () => { if (pickerOpen()) positionSidePicker(); });
-
   // 試音量大小: preview all timer sounds (「剩下 20 秒」 → 叮咚 → 「時間到」)
   el.testBellBtn.addEventListener('click', previewSounds);
 
@@ -1705,36 +1208,8 @@
   // Keyboard shortcuts on desktop: Space = pause/resume
   document.addEventListener('keydown', (e) => {
     if (page === 'seating') return; // v12: the 排位子 page has its own controls
-    // 成員全部重設 dialog: Esc = 否, Tab stays on 是 / 否, nothing else reacts
-    if (!el.clearDialog.hidden) {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        closeClearDialog(false);
-      } else if (e.key === 'Tab') {
-        e.preventDefault();
-        (document.activeElement === el.clearNo ? el.clearYes : el.clearNo).focus();
-      }
-      return;
-    }
-    // Side picker: Esc = 取消, Tab cycles inside it, ←→ move between 前／右／後／左
-    if (pickerOpen()) {
-      const items = Array.from(el.picker.querySelectorAll('button'));
-      const i = items.indexOf(document.activeElement);
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        closeSidePicker(true);
-      } else if (e.key === 'Tab') {
-        e.preventDefault();
-        const n = items.length;
-        items[((i < 0 ? 0 : i + (e.shiftKey ? -1 : 1)) + n) % n].focus();
-      } else if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && i >= 0 && i < 4) {
-        e.preventDefault();
-        items[(i + (e.key === 'ArrowLeft' ? 3 : 1)) % 4].focus();
-      }
-      return;
-    }
-    // Esc closes the 名單／設定 panel (but not while typing a name / composing)
-    if (e.key === 'Escape' && panelOpen && !(e.target && e.target.matches('input, textarea')) && !isImeBusy(e)) {
+    // Esc closes the 名單／設定 panel
+    if (e.key === 'Escape' && panelOpen) {
       setPanelOpen(false);
       el.panelToggle.focus();
       return;
@@ -1767,7 +1242,6 @@
     state.people = s.people;
     state.duration = s.duration;
     state.showSeats = s.showSeats;
-    if (state.selectedId && !findPerson(state.selectedId)) state.selectedId = null;
     render();
   });
 
@@ -1781,16 +1255,13 @@
   function reloadPeopleFromStorage() {
     const s = loadState();
     state.people = s.people;
-    if (state.selectedId && !findPerson(state.selectedId)) state.selectedId = null;
     if (timer.personId && !findPerson(timer.personId)) clearTimer();
   }
 
   function setPage(next) {
     if (next === page) return;
     if (next === 'seating') {
-      closeSidePicker(false);
-      closeClearDialog(false);
-      setPanelOpen(false);           // also ends 編輯名單
+      setPanelOpen(false);
       saveState();                   // the 排位子 page starts from the latest list
       if (document.activeElement) document.activeElement.blur();
       page = 'seating';

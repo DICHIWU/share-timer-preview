@@ -31,7 +31,7 @@
       </button>
       <button type="button" class="btn panel-toggle" id="panelToggle"
               aria-expanded="false" aria-controls="sidePanel">
-        <span class="panel-toggle-label" id="panelToggleLabel"><span aria-hidden="true">☰</span> 名單／座位／設定</span>
+        <span class="panel-toggle-label" id="panelToggleLabel"><span aria-hidden="true">☰</span> 名單／設定</span>
         <span class="panel-toggle-progress" id="toggleProgress">已分享 0/0</span>
       </button>
     </header>
@@ -67,7 +67,8 @@
     <div class="seats" id="seats" role="group" aria-label="座位表" hidden></div>
 
     <!-- ===== Settings & names (progress + reset live in the name-list header) ===== -->
-    <!-- Collapsed by default; opened with 名單／設定, auto-collapses when a timer starts -->
+    <!-- Collapsed by default; opened with 名單／設定, auto-collapses when a timer starts.
+         v13: no name editing here any more (it moved to the 排位子 page). -->
     <section class="side" id="sidePanel" aria-label="設定與名單" hidden>
       <!-- Hidden while someone is speaking -->
       <div class="card settings-card" id="settingsCard">
@@ -101,11 +102,6 @@
       </div>
 
       <div class="card list-card">
-        <!-- 編輯名單 header (replaces the normal header while editing) -->
-        <div class="edit-head" id="editHead" hidden>
-          <h2 class="card-title edit-title">編輯名單（排座位）</h2>
-          <button type="button" class="btn btn-primary btn-done" id="doneBtn">✓ 完成</button>
-        </div>
         <div class="card-head" id="listHead">
           <h2 class="card-title">分享名單</h2>
           <button type="button" class="btn btn-switch" id="seatsToggle" role="switch" aria-checked="true">
@@ -115,42 +111,37 @@
           <div class="progress" id="progress" aria-live="polite">已分享 0/0</div>
         </div>
         <div class="list-actions" id="listActions">
-          <button type="button" class="btn btn-secondary btn-small" id="editBtn" aria-pressed="false">✎ 編輯名單</button>
           <button type="button" class="btn btn-secondary btn-small" id="resetBtn" title="只把已分享狀態清掉並停止計時，名單保留" aria-label="全部重設分享狀態（名單保留）">↺ 全部重設</button>
         </div>
         <p class="hint" id="listHint">點名字開始計時；點灰色名字可恢復為未分享。</p>
 
         <ol class="people" id="people"></ol>
-        <p class="empty" id="emptyMsg" hidden>名單是空的，請按「編輯名單」新增成員。</p>
+        <p class="empty" id="emptyMsg" hidden>名單是空的，請到「排位子」新增成員。</p>
 
-        <form class="add-form" id="addForm" hidden autocomplete="off">
-          <label class="visually-hidden" for="addInput">新增成員姓名</label>
-          <input type="text" id="addInput" class="text-input" placeholder="輸入姓名" maxlength="30" enterkeyhint="done">
-          <button type="submit" class="btn btn-primary">＋ 新增</button>
-        </form>
-        <!-- 編輯名單 only: clears ALL names (asks 是／否 in a dialog first) -->
-        <div class="edit-foot" id="editFoot" hidden>
-          <button type="button" class="btn btn-secondary btn-clear" id="clearMembersBtn">成員全部重設</button>
-        </div>
       </div>
     </section>
   </div>
 
-  <!-- ===== v12: 排位子 page (3D, built by seating.js with Three.js; fully offline) ===== -->
-  <section class="seating" id="seatingPage" aria-label="排位子" hidden>
+  <!-- ===== v12/v13: 排位子 page (3D, built by seating.js with Three.js; fully offline).
+       v13: the name list is edited here (右側「☰ 名單」 panel) and each of the 4 days
+       remembers its own seats. ===== -->
+  <section class="seating" id="seatingPage" aria-label="排位子" data-panel="closed" hidden>
     <header class="seating-bar">
       <button type="button" class="btn seating-back" id="seatingBack"><span aria-hidden="true">←</span> 回計時</button>
       <h1 class="seating-title">排位子</h1>
       <button type="button" class="btn seating-standall" id="seatingStandAll">大家起立</button>
+      <button type="button" class="btn seating-panel-btn" id="seatingPanelBtn"
+              aria-expanded="false" aria-controls="seatingPanel">
+        <span id="seatingPanelBtnLabel">☰ 名單</span>
+      </button>
     </header>
     <div class="seating-info" id="seatingInfo">
-      <p class="seating-hint" id="seatingHint" aria-live="polite">點一個人讓他站起來，再點要坐的位子。</p>
-      <!-- Shown while someone is selected (the row has a fixed height: no layout shift) -->
-      <div class="seating-gender" id="seatingGender" role="group" aria-label="性別" hidden>
-        <span class="seating-gender-label">性別</span>
-        <button type="button" class="btn seating-g" data-gender="m">男</button>
-        <button type="button" class="btn seating-g" data-gender="f">女</button>
-        <button type="button" class="btn seating-g" data-gender="">未設</button>
+      <!-- v13: 第1天～第4天 (each day keeps its own seats; built by seating.js) -->
+      <div class="seating-days" id="seatingDays" role="group" aria-label="選擇第幾天的座位"></div>
+      <!-- Hint strip; messages (「還有 N 人沒有位子」…) show here, never over the 3D name tags -->
+      <div class="seating-msg">
+        <p class="seating-hint" id="seatingHint" aria-live="polite">點一個人讓他站起來，再點要坐的位子。</p>
+        <div class="seating-toast" id="seatingToast" role="alert" hidden></div>
       </div>
     </div>
     <div class="seating-stage" id="seatingStage">
@@ -159,33 +150,43 @@
     <footer class="seating-chairs" id="seatingChairs" role="group" aria-label="每一邊的椅子數">
       <!-- one counter per side: 前 − 3 ＋ (built by seating.js) -->
     </footer>
-    <div class="seating-toast" id="seatingToast" role="alert" hidden></div>
-  </section>
 
-  <!-- 成員全部重設 confirmation (not window.confirm): 是 clears everyone, 否 / Esc cancels -->
-  <div class="modal" id="clearDialog" hidden>
-    <div class="modal-box" role="alertdialog" aria-modal="true" aria-labelledby="clearDialogTitle">
-      <h2 class="modal-title" id="clearDialogTitle">確定清除全部成員？</h2>
-      <div class="modal-actions">
-        <button type="button" class="btn btn-modal btn-yes" id="clearYes">是</button>
-        <button type="button" class="btn btn-modal btn-no" id="clearNo">否</button>
+    <!-- v13: 名單 panel (docked on the right on iPad / laptop, an overlay drawer on phones) -->
+    <div class="seating-backdrop" id="seatingBackdrop" hidden></div>
+    <aside class="seating-panel" id="seatingPanel" aria-label="名單" hidden>
+      <div class="card sp-card">
+        <div class="card-head sp-head">
+          <h2 class="card-title">名單<span class="sp-count" id="seatingCount"></span></h2>
+          <button type="button" class="btn btn-secondary btn-small sp-close" id="seatingPanelClose">✕ 收合</button>
+        </div>
+        <p class="hint">點名字就能改名；「男／女」決定小人的顏色。新成員會先站在等候區。</p>
+        <form class="add-form sp-add" id="seatingAddForm" autocomplete="off">
+          <label class="visually-hidden" for="seatingAddInput">新增成員姓名</label>
+          <input type="text" id="seatingAddInput" class="text-input" placeholder="輸入姓名" maxlength="30" enterkeyhint="done">
+          <button type="submit" class="btn btn-primary">＋ 新增</button>
+        </form>
+        <ol class="sp-list" id="seatingList" aria-label="成員"></ol>
+        <p class="empty" id="seatingEmpty" hidden>名單是空的，請在上面輸入姓名新增。</p>
+      </div>
+      <div class="card sp-card sp-day-card">
+        <h2 class="card-title" id="seatingDayTitle">第1天的座位</h2>
+        <p class="hint" id="seatingDayStatus"></p>
+        <button type="button" class="btn btn-secondary btn-clear" id="seatingClearDay">清除這天記錄</button>
+      </div>
+    </aside>
+
+    <!-- In-app confirm (not window.confirm): 刪除成員 / 清除這天記錄 -->
+    <div class="modal" id="seatingConfirm" hidden>
+      <div class="modal-box" role="alertdialog" aria-modal="true" aria-labelledby="seatingConfirmTitle" aria-describedby="seatingConfirmMsg">
+        <h2 class="modal-title" id="seatingConfirmTitle"></h2>
+        <p class="modal-msg" id="seatingConfirmMsg"></p>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-modal btn-yes" id="seatingConfirmYes">是</button>
+          <button type="button" class="btn btn-modal btn-no" id="seatingConfirmNo">否</button>
+        </div>
       </div>
     </div>
-  </div>
-
-  <!-- 編輯名單: side picker opened from a row's seat-label button (「前1 ▾」).
-       Anchored under / over that row on wide screens; a bottom sheet on phones. -->
-  <div class="picker-backdrop" id="sidePickerBackdrop" hidden></div>
-  <div class="side-picker" id="sidePicker" role="dialog" aria-labelledby="sidePickerTitle" hidden>
-    <h2 class="side-picker-title" id="sidePickerTitle">坐哪一邊？</h2>
-    <div class="side-picker-sides" id="sidePickerSides" role="group" aria-label="前、右、後、左">
-      <button type="button" class="btn btn-pick-side" data-side="前">前</button>
-      <button type="button" class="btn btn-pick-side" data-side="右">右</button>
-      <button type="button" class="btn btn-pick-side" data-side="後">後</button>
-      <button type="button" class="btn btn-pick-side" data-side="左">左</button>
-    </div>
-    <button type="button" class="btn btn-secondary btn-pick-cancel" id="sidePickerCancel">取消</button>
-  </div>
+  </section>
 
   <!-- Screen-reader announcements (time's up, overtime, etc.) -->
   <div class="visually-hidden" id="announcer" aria-live="assertive" aria-atomic="true"></div>
