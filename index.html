@@ -25,6 +25,10 @@
     <!-- ===== Top bar: group logo (top-left) + 名單／座位／設定 panel toggle (top-right) ===== -->
     <header class="topbar">
       <img class="logo" src="./icons/logo.png" alt="心成" width="400" height="120" decoding="async">
+      <!-- v12: switches to the 3D 排位子 page (seating.js) -->
+      <button type="button" class="btn seating-btn" id="seatingBtn" aria-label="排位子（3D 座位編排）">
+        <span class="seating-btn-icon" aria-hidden="true">🪑</span><span class="seating-btn-text">排位子</span>
+      </button>
       <button type="button" class="btn panel-toggle" id="panelToggle"
               aria-expanded="false" aria-controls="sidePanel">
         <span class="panel-toggle-label" id="panelToggleLabel"><span aria-hidden="true">☰</span> 名單／座位／設定</span>
@@ -132,6 +136,32 @@
     </section>
   </div>
 
+  <!-- ===== v12: 排位子 page (3D, built by seating.js with Three.js; fully offline) ===== -->
+  <section class="seating" id="seatingPage" aria-label="排位子" hidden>
+    <header class="seating-bar">
+      <button type="button" class="btn seating-back" id="seatingBack"><span aria-hidden="true">←</span> 回計時</button>
+      <h1 class="seating-title">排位子</h1>
+      <button type="button" class="btn seating-standall" id="seatingStandAll">大家起立</button>
+    </header>
+    <div class="seating-info" id="seatingInfo">
+      <p class="seating-hint" id="seatingHint" aria-live="polite">點一個人讓他站起來，再點要坐的位子。</p>
+      <!-- Shown while someone is selected (the row has a fixed height: no layout shift) -->
+      <div class="seating-gender" id="seatingGender" role="group" aria-label="性別" hidden>
+        <span class="seating-gender-label">性別</span>
+        <button type="button" class="btn seating-g" data-gender="m">男</button>
+        <button type="button" class="btn seating-g" data-gender="f">女</button>
+        <button type="button" class="btn seating-g" data-gender="">未設</button>
+      </div>
+    </div>
+    <div class="seating-stage" id="seatingStage">
+      <p class="seating-error" id="seatingError" hidden></p>
+    </div>
+    <footer class="seating-chairs" id="seatingChairs" role="group" aria-label="每一邊的椅子數">
+      <!-- one counter per side: 前 − 3 ＋ (built by seating.js) -->
+    </footer>
+    <div class="seating-toast" id="seatingToast" role="alert" hidden></div>
+  </section>
+
   <!-- 成員全部重設 confirmation (not window.confirm): 是 clears everyone, 否 / Esc cancels -->
   <div class="modal" id="clearDialog" hidden>
     <div class="modal-box" role="alertdialog" aria-modal="true" aria-labelledby="clearDialogTitle">
@@ -161,5 +191,7 @@
   <div class="visually-hidden" id="announcer" aria-live="assertive" aria-atomic="true"></div>
 
   <script src="./app.js" defer></script>
+  <!-- v12: 排位子 page. Imports ./vendor/three.module.min.js (local copy, never a CDN). -->
+  <script type="module" src="./seating.js"></script>
 </body>
 </html>

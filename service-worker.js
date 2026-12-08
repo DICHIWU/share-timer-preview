@@ -3,7 +3,7 @@
    (stale-while-revalidate). Bump CACHE_VERSION whenever assets change. */
 'use strict';
 
-const CACHE_VERSION = 'v11';
+const CACHE_VERSION = 'v12';
 const CACHE_PREFIX = 'share-timer-';
 const CACHE_NAME = CACHE_PREFIX + CACHE_VERSION;
 
@@ -12,6 +12,10 @@ const ASSETS = [
   './index.html',
   './styles.css',
   './app.js',
+  './seating.js',                    // v12: 3D 排位子 page
+  './vendor/three.module.min.js',    // v12: Three.js 0.185.1 (local, never a CDN)
+  './vendor/three.core.min.js',      //      imported by three.module.min.js
+  './vendor/THREE-LICENSE.txt',
   './manifest.json',
   './icons/icon-180.png',
   './icons/icon-192.png',

@@ -1132,3 +1132,261 @@ button, input { font: inherit; color: inherit; }
     --dial-open: max(140px, min(220px, calc(100vw - 56px), calc(var(--vh) * 26)));
   }
 }
+
+/* =====================================================================
+   v12 — 「排位子」 button (next to the logo) + the 3D 排位子 page (seating.js)
+   ===================================================================== */
+
+/* Sits right after the logo; margin-right:auto keeps ☰ at the far right */
+.btn.seating-btn {
+  flex: none;
+  margin-right: auto;
+  min-height: 44px;
+  padding: 4px 12px;
+  gap: 4px;
+  border-radius: 14px;
+  background: var(--card-2);
+  border: 1px solid #475569;
+  color: var(--text);
+  font-size: 1rem;
+  white-space: nowrap;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, .3);
+}
+.btn.seating-btn:active { background: var(--card); }
+.seating-btn-icon { font-size: 1.05em; line-height: 1; }
+/* Narrow phones: text only, tighter top bar so logo + 排位子 + ☰ fit on one line */
+@media (max-width: 430px) {
+  .topbar { gap: 8px; }
+  .seating-btn-icon { display: none; }
+  .btn.seating-btn { padding-inline: 8px; font-size: .92rem; }
+}
+/* Small phones (< 380px, e.g. 375 / 320 wide): no room on one line → 排位子 goes under
+   the logo. The dial is width-limited there, so the extra row costs it nothing. */
+@media (max-width: 379px) {
+  .topbar { flex-wrap: wrap; row-gap: 6px; }
+  .btn.seating-btn { order: 3; margin-right: 0; min-height: 40px; padding-inline: 12px; }
+}
+/* Phones on their side: compact button so it stays clear of the dial */
+@media (orientation: landscape) and (max-height: 500px) {
+  .btn.seating-btn { min-height: 36px; padding: 2px 9px; font-size: .92rem; }
+  .seating-btn-icon { display: none; }
+}
+
+/* ---------- 排位子 page: full screen, flat UI around a 3D stage ---------- */
+.seating {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  padding-left: var(--safe-left);
+  padding-right: var(--safe-right);
+}
+.seating-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: calc(var(--safe-top) + 8px) 12px 4px;
+}
+.seating-title {
+  flex: 1 1 auto;
+  margin: 0;
+  text-align: center;
+  font-size: 1.4rem;
+  letter-spacing: .08em;
+}
+.btn.seating-back { background: #2563eb; color: #fff; font-size: 1.1rem; }
+.btn.seating-back:active { background: #1d4ed8; }
+.btn.seating-standall {
+  background: var(--card-2);
+  border: 1px solid #64748b;
+  color: var(--text);
+  font-size: 1.1rem;
+}
+.btn.seating-standall:disabled { opacity: .45; cursor: default; }
+
+/* Hint + (while someone is selected) the 性別 男／女／未設 picker.
+   Fixed height per screen size: showing the picker never resizes the 3D view. */
+.seating-info {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  align-content: center;
+  justify-content: center;
+  gap: 4px 16px;
+  padding: 0 12px;
+  font-size: 1.05rem;
+  line-height: 1.35;
+  height: 56px;
+  overflow: hidden;
+}
+.seating-hint { margin: 0; color: #cbd5e1; text-align: center; }
+.seating-gender { display: flex; align-items: center; gap: 6px; }
+.seating-gender-label { color: var(--muted); font-weight: 700; }
+@media (max-width: 999px) {
+  .seating-info { height: calc(2 * 1.35em + 56px); }
+}
+.btn.seating-g {
+  min-height: 44px;
+  min-width: 56px;
+  padding: 6px 12px;
+  background: var(--card-2);
+  border: 1px solid #475569;
+  color: var(--text);
+}
+.btn.seating-g.is-on[data-gender="m"] { background: #2563eb; border-color: #93c5fd; color: #fff; }
+.btn.seating-g.is-on[data-gender="f"] { background: #dc2626; border-color: #fca5a5; color: #fff; }
+.btn.seating-g.is-on[data-gender=""]  { background: #e5e7eb; border-color: #fff; color: #0f172a; }
+
+.seating-stage {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+.seating-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  touch-action: none;          /* taps only: no scroll / zoom gestures on the 3D view */
+  cursor: pointer;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+.seating-error {
+  margin: 0;
+  padding: 24px;
+  font-size: 1.2rem;
+  text-align: center;
+  color: #fecaca;
+}
+
+.seating-chairs {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px 14px;
+  padding: 6px 12px calc(var(--safe-bottom) + 10px);
+}
+.chair-ctl {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 14px;
+  background: var(--card);
+  border: 1px solid var(--line);
+}
+.chair-side { font-size: 1.2rem; font-weight: 800; min-width: 1.3em; text-align: center; }
+.btn.chair-btn {
+  min-width: 48px;
+  min-height: 48px;
+  padding: 0;
+  font-size: 1.5rem;
+  background: var(--card-2);
+  border: 1px solid #475569;
+  color: var(--text);
+}
+.btn.chair-btn:disabled { opacity: .4; cursor: default; }
+.chair-n {
+  min-width: 3.2em;
+  text-align: center;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.seating-toast {
+  position: fixed;
+  left: 50%;
+  top: 42%;
+  transform: translate(-50%, -50%);
+  z-index: 30;
+  max-width: min(90vw, 520px);
+  padding: 20px 28px;
+  border-radius: 18px;
+  background: #b91c1c;
+  color: #fff;
+  font-size: 1.5rem;
+  font-weight: 800;
+  text-align: center;
+  white-space: pre-line;
+  box-shadow: 0 10px 40px rgba(0, 0, 0, .5);
+  pointer-events: none;
+}
+.seating-toast[data-kind="info"] { background: #1e293b; border: 1px solid #64748b; font-size: 1.2rem; }
+
+/* Phones (portrait): compact bars, chair counters in a 2×2 grid */
+@media (max-width: 560px) {
+  .seating-bar { gap: 6px; padding-inline: 8px; }
+  .seating-title { font-size: 1.15rem; letter-spacing: 0; }
+  .btn.seating-back, .btn.seating-standall { font-size: 1rem; padding-inline: 10px; }
+  .seating-info { font-size: .92rem; height: calc(2 * 1.35em + 54px); padding-inline: 8px; row-gap: 2px; }
+  .seating-chairs {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+    padding-inline: 6px;
+  }
+  .chair-ctl { justify-content: space-between; gap: 2px; padding: 3px 5px; }
+  .btn.chair-btn { min-width: 44px; min-height: 44px; }
+  .chair-n { min-width: 1.6em; }
+  .chair-unit { display: none; }
+  .btn.seating-g { min-width: 48px; padding-inline: 8px; }
+}
+@media (max-width: 340px) {
+  .btn.seating-back, .btn.seating-standall { font-size: .92rem; padding-inline: 8px; }
+  .seating-title { font-size: 1rem; }
+  .btn.chair-btn { min-width: 40px; min-height: 42px; }
+}
+
+/* Short landscape (phones on their side): controls in a left column, 3D view on the right */
+@media (orientation: landscape) and (max-height: 560px) {
+  .seating {
+    display: grid;
+    grid-template-columns: minmax(220px, 30vw) minmax(0, 1fr);
+    grid-template-rows: auto auto minmax(0, 1fr);
+    grid-template-areas: "bar stage" "info stage" "chairs stage";
+  }
+  .seating-bar { grid-area: bar; padding: calc(var(--safe-top) + 6px) 8px 4px; gap: 6px; }
+  .seating-title { display: none; }
+  .btn.seating-back, .btn.seating-standall { flex: 1 1 0; font-size: 1rem; padding-inline: 8px; }
+  .seating-info {
+    grid-area: info;
+    height: auto;
+    font-size: .92rem;
+    padding: 2px 8px;
+    justify-content: flex-start;
+  }
+  .seating-hint { text-align: left; }
+  .seating-stage { grid-area: stage; }
+  .seating-chairs {
+    grid-area: chairs;
+    display: flex;
+    flex-direction: column;
+    flex-wrap: nowrap;
+    align-items: stretch;
+    justify-content: flex-start;
+    gap: 4px;
+    padding: 4px 8px calc(var(--safe-bottom) + 6px);
+    overflow-y: auto;
+  }
+  .chair-ctl { justify-content: space-between; padding: 2px 6px; }
+  .btn.chair-btn { min-width: 44px; min-height: 40px; }
+}
+
+/* Portrait: text-only 排位子 (narrower) so the 前 row can stay on the logo line on iPads */
+@media (orientation: portrait) {
+  .seating-btn-icon { display: none; }
+  .btn.seating-btn { padding-inline: 10px; }
+}
+@media (orientation: portrait) and (max-width: 430px) {
+  .btn.seating-btn { padding-inline: 8px; }
+}
+@media (orientation: portrait) and (max-width: 379px) {
+  .btn.seating-btn { padding-inline: 12px; }
+}

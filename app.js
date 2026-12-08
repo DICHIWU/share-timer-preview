@@ -21,6 +21,8 @@
   const SIDE_CLASS = { 前: 'top', 右: 'right', 後: 'bottom', 左: 'left' };
   const isSide = (s) => SIDES.includes(s);
   const sideRank = (s) => SIDES.indexOf(s);
+  // v12: optional gender, set on the 排位子 page ('m' 男 / 'f' 女; missing = not set).
+  const isGender = (g) => g === 'm' || g === 'f';
 
   // ---------- Small helpers ----------
   const $ = (id) => document.getElementById(id);
@@ -130,7 +132,9 @@
             seen.add(id);
             const side = isSide(p.side) ? p.side : null;
             const seat = Number.isFinite(p.seat) ? p.seat : Infinity;
-            return { person: { id, name: cleanName(p.name) || '成員', done: p.done === true, side }, seat, i };
+            const person = { id, name: cleanName(p.name) || '成員', done: p.done === true, side };
+            if (isGender(p.gender)) person.gender = p.gender; // v12 (排位子): keep it round-trip
+            return { person, seat, i };
           });
         // v10 saves: side + seat (1-based order within the side). Sided people keep their
         // saved order; anyone unsided (v9 saves) is appended and migrated.
@@ -158,7 +162,12 @@
         duration: state.duration,
         showSeats: state.showSeats,
         // side + seat (order within the side, 1-based); the array itself is also in seat order
-        people: state.people.map((p) => ({ id: p.id, name: p.name, done: p.done, side: p.side, seat: ++n[p.side] })),
+        // v12: gender (set on the 排位子 page) is written back so the timer never drops it
+        people: state.people.map((p) => {
+          const o = { id: p.id, name: p.name, done: p.done, side: p.side, seat: ++n[p.side] };
+          if (isGender(p.gender)) o.gender = p.gender;
+          return o;
+        }),
       }));
     } catch (e) { /* quota / private mode: ignore */ }
   }
@@ -529,6 +538,9 @@
     seats: $('seats'),
     seatsToggle: $('seatsToggle'),
     logo: document.querySelector('.topbar .logo'),
+    seatingBtn: $('seatingBtn'),       // v12: 排位子 (next to the logo)
+    seatingPage: $('seatingPage'),     // v12: the 3D 排位子 page (seating.js)
+    seatingBack: $('seatingBack'),
   };
 
   // ---------- 名單／座位／設定 panel (collapsed by default; not persisted) ----------
@@ -1398,6 +1410,17 @@
     };
   }
 
+  // v12: the top-left obstacle = logo + the 排位子 button beside it (union of both boxes).
+  function topLeftRect() {
+    const a = el.logo.getBoundingClientRect();
+    const b = el.seatingBtn ? el.seatingBtn.getBoundingClientRect() : null;
+    if (!b || !b.width) return a;
+    return {
+      left: Math.min(a.left, b.left), right: Math.max(a.right, b.right),
+      top: Math.min(a.top, b.top), bottom: Math.max(a.bottom, b.bottom),
+    };
+  }
+
   // Normal mode: the whole screen; the logo (top-left) and ☰ (top-right) are obstacles.
   function layoutNormal(stage) {
     const W = stage.width;
@@ -1407,7 +1430,7 @@
     const s = Math.min(1.6, Math.max(0.6, landscape
       ? Math.min(W / 1180, H / 820)
       : Math.min(W / 820, H / 1180)));
-    const logo = el.logo.getBoundingClientRect();
+    const logo = topLeftRect();
     const tog = el.panelToggle.getBoundingClientRect();
     const bar = {
       lo: logo.right - stage.left + 10,
@@ -1422,7 +1445,7 @@
   function layoutEdit(stage) {
     const W = stage.width;
     const H = stage.height;
-    const logo = el.logo.getBoundingClientRect();
+    const logo = topLeftRect();
     const tog = el.panelToggle.getBoundingClientRect();
     const padL = Math.max(8, logo.left - stage.left);
     let R;
@@ -1681,6 +1704,7 @@
 
   // Keyboard shortcuts on desktop: Space = pause/resume
   document.addEventListener('keydown', (e) => {
+    if (page === 'seating') return; // v12: the 排位子 page has its own controls
     // 成員全部重設 dialog: Esc = 否, Tab stays on 是 / 否, nothing else reacts
     if (!el.clearDialog.hidden) {
       if (e.key === 'Escape') {
@@ -1738,7 +1762,7 @@
 
   // Keep other tabs in sync if names change there (desktop)
   window.addEventListener('storage', (e) => {
-    if (e.key !== STORAGE_KEY || isActive()) return;
+    if (e.key !== STORAGE_KEY || isActive() || page === 'seating') return;
     const s = loadState();
     state.people = s.people;
     state.duration = s.duration;
@@ -1746,6 +1770,60 @@
     if (state.selectedId && !findPerson(state.selectedId)) state.selectedId = null;
     render();
   });
+
+  // ---------- v12: 排位子 page (3D, seating.js) ----------
+  // One document, two "pages": the timer (#app) and 排位子 (#seatingPage). The timer keeps
+  // running in the background. seating.js writes side / seat / gender straight into
+  // shareTimer.v1 and fires 'sharetimer:people-changed'; the timer then re-reads the list
+  // (ids are kept, so the current speaker and 已分享 states stay as they were).
+  let page = 'timer';
+
+  function reloadPeopleFromStorage() {
+    const s = loadState();
+    state.people = s.people;
+    if (state.selectedId && !findPerson(state.selectedId)) state.selectedId = null;
+    if (timer.personId && !findPerson(timer.personId)) clearTimer();
+  }
+
+  function setPage(next) {
+    if (next === page) return;
+    if (next === 'seating') {
+      closeSidePicker(false);
+      closeClearDialog(false);
+      setPanelOpen(false);           // also ends 編輯名單
+      saveState();                   // the 排位子 page starts from the latest list
+      if (document.activeElement) document.activeElement.blur();
+      page = 'seating';
+      document.body.dataset.page = 'seating';
+      el.app.hidden = true;
+      el.seatingPage.hidden = false;
+      window.dispatchEvent(new CustomEvent('sharetimer:seating-open'));
+    } else {
+      page = 'timer';
+      document.body.dataset.page = 'timer';
+      el.seatingPage.hidden = true;
+      el.app.hidden = false;
+      window.dispatchEvent(new CustomEvent('sharetimer:seating-close'));
+      reloadPeopleFromStorage();
+      render();
+      queueSeatLayout();
+      el.seatingBtn.focus({ preventScroll: true });
+    }
+  }
+
+  if (el.seatingBtn && el.seatingPage) {
+    el.seatingBtn.addEventListener('click', () => setPage('seating'));
+    // 回計時: seating.js may refuse (「還有 N 人沒有位子」). If it failed to load, just go back.
+    el.seatingBack.addEventListener('click', () => {
+      const api = window.ShareTimerSeating;
+      if (api && typeof api.requestClose === 'function' && !api.requestClose()) return;
+      setPage('timer');
+    });
+    window.addEventListener('sharetimer:people-changed', () => {
+      reloadPeopleFromStorage();
+      if (page === 'timer') render();
+    });
+  }
 
   // ---------- Service worker ----------
   if ('serviceWorker' in navigator && window.isSecureContext) {
